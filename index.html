@@ -266,6 +266,7 @@
         <button class="toggle" id="tgAdd">＋ Add part</button>
         <button class="toggle" id="tgMove">✥ Fix positions</button>
         <button class="toggle hidden" id="tgUndoMove">↶ Undo move</button>
+        <button class="toggle" id="tgSnap" title="Pull each part onto the real part in the photo">🧲 Snap to parts</button>
         <button class="toggle hidden" id="tgSide">⇆ Solder side</button>
         <button class="toggle hidden" id="tgGhost">See-through</button>
         <span style="flex:1"></span>
@@ -355,7 +356,7 @@
   <details class="card small hidden" id="rawCard"><summary class="muted">Raw scan result (for troubleshooting)</summary>
     <button class="btn" style="margin:8px 0" id="copyRaw">Copy</button>
     <pre id="rawData" style="white-space:pre-wrap;word-break:break-word;max-height:300px;overflow:auto;font-size:11px"></pre></details>
-  <footer>BoardScan prototype · AI identification can be wrong — always confirm markings and measurements before replacing parts.<br><span id="appVersion">Version 2026-12-13c · fix positions</span></footer>
+  <footer>BoardScan prototype · AI identification can be wrong — always confirm markings and measurements before replacing parts.<br><span id="appVersion">Version 2026-12-14 · snap to parts</span></footer>
 </main>
 
 <div id="toast"></div>
@@ -1051,9 +1052,10 @@ async function runScan(img, url){
     if(pr.status==='rejected'){ S.raw._partsError = pr.reason?.message || 'unknown error'; S.lastDebug = pr.reason?.debug; }
     else if(pr.value?._tileNote) S.raw._tileNote = pr.value._tileNote;
     updateScan();
+    const snapped = S.acc.length ? snapParts(true) : 0;
     saveCurrent();
     if(navigator.vibrate) try{ navigator.vibrate(30); }catch(e){}
-    toast(S.acc.length ? `Scan complete — ${S.acc.length} parts found` : 'Scan complete');
+    toast(S.acc.length ? `Scan complete — ${S.acc.length} parts found${snapped?`, ${snapped} snapped onto the board`:''}` : 'Scan complete');
   }catch(e){ if(token===S.scanToken) showError(e.message, e.debug); }
   finally{ if(token===S.scanToken){ S.scanning=false; S.partsLoading=false; keepAwake(false); } }
 }
@@ -2443,6 +2445,203 @@ function saveAlign(){
   toast('Solder side lined up');
 }
 
+/* ---------- snap to parts: find the real parts in the photo and pull each AI box onto one ----------
+   Runs on the phone, no AI. The board is found by its colour (the commonest strong hue in the middle
+   of the photo). Anything on the board that is not board-coloured (black bodies, beige capacitors,
+   silver solder) is a candidate; thin printed text is removed by eroding then re-growing the mask, so
+   only solid blobs are left. Each AI part is then matched one-to-one to the nearest blob of a similar
+   size, and its box becomes that blob's box. Parts moved by hand are never changed. */
+function detectBlobs(){
+  const src=S.fullCanvas; if(!src) return null;
+  const k=Math.min(1, 1000/Math.max(src.width,src.height));
+  const w=Math.max(1,Math.round(src.width*k)), h=Math.max(1,Math.round(src.height*k));
+  const c=document.createElement('canvas'); c.width=w; c.height=h;
+  const g=c.getContext('2d',{willReadFrequently:true}); g.drawImage(src,0,0,w,h);
+  const d=g.getImageData(0,0,w,h).data, n=w*h;
+  const HU=new Float32Array(n), SA=new Float32Array(n), VA=new Float32Array(n);
+  for(let i=0;i<n;i++){
+    const r=d[i*4]/255, gg=d[i*4+1]/255, b=d[i*4+2]/255, mx=Math.max(r,gg,b), mn=Math.min(r,gg,b), df=mx-mn;
+    let hu=0;
+    if(df>1e-6) hu = mx===r ? ((gg-b)/df+6)%6 : mx===gg ? (b-r)/df+2 : (r-gg)/df+4;
+    HU[i]=hu*60; SA[i]=mx>0?df/mx:0; VA[i]=mx;
+  }
+  // the board's colour: the commonest strong hue in the middle 60% of the photo
+  const bins=new Float32Array(36); let sampled=0;
+  for(let y=Math.round(h*.2);y<h*.8;y+=2) for(let x=Math.round(w*.2);x<w*.8;x+=2){
+    const i=y*w+x; sampled++;
+    if(SA[i]>0.25 && VA[i]>0.15) bins[Math.floor(HU[i]/10)%36]++;
+  }
+  let pk=0; for(let i=1;i<36;i++) if(bins[i]>bins[pk]) pk=i;
+  const peak=bins[pk]+bins[(pk+35)%36]+bins[(pk+1)%36];
+  if(peak < sampled*0.2) return {error:'board-colour'};
+  let sx=0, sy=0;   // circular mean of the peak's hues
+  for(const j of [pk-1,pk,pk+1]){ const jj=(j+36)%36, a=(jj*10+5)*Math.PI/180; sx+=Math.cos(a)*bins[jj]; sy+=Math.sin(a)*bins[jj]; }
+  const H0=(Math.atan2(sy,sx)*180/Math.PI+360)%360;
+  const board=new Uint8Array(n);
+  for(let i=0;i<n;i++){
+    const dh=Math.abs(((HU[i]-H0+540)%360)-180);
+    board[i] = (dh<32 && SA[i]>0.16 && VA[i]>0.06) ? 1 : 0;
+  }
+  // board edges: the longest run of rows / columns that are mostly board-coloured
+  // profiles are smoothed and short gaps bridged, so a column of chips or a printed line can't split the board
+  const run=(len, frac)=>{
+    const f=new Float32Array(len); for(let i=0;i<len;i++) f[i]=frac(i);
+    const win=Math.max(1,Math.round(len*0.01)), sm=new Float32Array(len);
+    for(let i=0;i<len;i++){ let t=0,c=0; for(let j=Math.max(0,i-win);j<=Math.min(len-1,i+win);j++){ t+=f[j]; c++; } sm[i]=t/c; }
+    const runs=[]; let s=-1;
+    for(let i=0;i<=len;i++){ const on=i<len && sm[i]>0.07; if(on && s<0) s=i; if(!on && s>=0){ runs.push([s,i-1]); s=-1; } }
+    const gap=len*0.06, merged=[];
+    runs.forEach(r=>{ const l=merged[merged.length-1]; if(l && r[0]-l[1]<gap) l[1]=r[1]; else merged.push(r.slice()); });
+    return merged.reduce((b,r)=>r[1]-r[0]>b[1]-b[0]?r:b, [0,-1]);
+  };
+  const rowF=y=>{ let t=0; for(let x=0;x<w;x++) t+=board[y*w+x]; return t/w; };
+  const [y0,y1]=run(h,rowF);
+  const colF=x=>{ let t=0; for(let y=y0;y<=y1;y++) t+=board[y*w+x]; return t/Math.max(1,y1-y0+1); };
+  const [x0,x1]=run(w,colF);
+  const bw=x1-x0+1, bh=y1-y0+1;
+  if(bw<w*0.15 || bh<h*0.15) return {error:'board-edge'};
+  const BL=Math.max(bw,bh);
+  // candidate mask inside the board rectangle: part bodies only — not board-coloured, and not
+  // bright and grey (silver solder, white print), which would join neighbouring parts together
+  let m=new Uint8Array(bw*bh);
+  for(let y=0;y<bh;y++) for(let x=0;x<bw;x++){
+    const i=(y+y0)*w+x+x0;
+    m[y*bw+x] = (board[i] || (VA[i]>0.5 && SA[i]<0.28)) ? 0 : 1;
+  }
+  // opening: erode then dilate with a square, which removes printed text and thin tracks
+  const rr=Math.max(1,Math.round(BL*0.004));
+  const pass=(a, erode, horiz)=>{
+    const o=new Uint8Array(a.length), L1=horiz?bw:bh, L2=horiz?bh:bw;
+    for(let j=0;j<L2;j++){
+      let cnt=0; const at=i=>horiz? a[j*bw+i] : a[i*bw+j];
+      for(let i=0;i<Math.min(rr,L1);i++) cnt+=at(i);
+      for(let i=0;i<L1;i++){
+        if(i+rr<L1) cnt+=at(i+rr);
+        if(i-rr-1>=0) cnt-=at(i-rr-1);
+        const span=Math.min(L1-1,i+rr)-Math.max(0,i-rr)+1;
+        const v = erode ? (cnt===span?1:0) : (cnt>0?1:0);
+        if(horiz) o[j*bw+i]=v; else o[i*bw+j]=v;
+      }
+    }
+    return o;
+  };
+  m=pass(pass(m,true,true),true,false); m=pass(pass(m,false,true),false,false);
+  // connected blobs
+  const lab=new Int32Array(bw*bh), stack=new Int32Array(bw*bh), blobs=[];
+  for(let s0=0;s0<bw*bh;s0++){
+    if(!m[s0] || lab[s0]) continue;
+    let sp=0, area=0, ax0=bw, ay0=bh, ax1=0, ay1=0, edge=false; stack[sp++]=s0; lab[s0]=blobs.length+1;
+    while(sp){
+      const p=stack[--sp], x=p%bw, y=(p-x)/bw; area++;
+      if(x<ax0) ax0=x; if(x>ax1) ax1=x; if(y<ay0) ay0=y; if(y>ay1) ay1=y;
+      if(x===0||y===0||x===bw-1||y===bh-1) edge=true;
+      const nb=[x>0?p-1:-1, x<bw-1?p+1:-1, y>0?p-bw:-1, y<bh-1?p+bw:-1];
+      for(const q of nb) if(q>=0 && m[q] && !lab[q]){ lab[q]=blobs.length+1; stack[sp++]=q; }
+    }
+    blobs.push({x0:ax0,y0:ay0,x1:ax1,y1:ay1,area,edge});
+  }
+  const minA=Math.max(12,(BL*0.013)**2), maxA=bw*bh*0.12;
+  const out=blobs.filter(b=>!b.edge && b.area>=minA && b.area<=maxA).map(b=>{
+    const X0=(b.x0+x0)/w*1000, Y0=(b.y0+y0)/h*1000, X1=(b.x1+x0+1)/w*1000, Y1=(b.y1+y0+1)/h*1000;
+    return {box:[X0,Y0,X1-X0,Y1-Y0].map(v=>Math.round(v*10)/10), px:b.area, fill:b.area/((b.x1-b.x0+1)*(b.y1-b.y0+1))};
+  });
+  return {blobs:out, board:[x0/w*1000, y0/h*1000, (x1+1)/w*1000, (y1+1)/h*1000], asp:h/w};
+}
+
+/* Match AI parts to detected blobs. Returns [{id, box}] for parts that should move.
+   The AI's errors are usually shared by neighbouring parts (a whole area drawn a little low), so
+   first each part lists the shifts that would put it on a nearby blob of a similar size, and takes
+   the shift that most of its neighbours could also make. Then the real one-to-one matching is done. */
+function planSnap(parts, det){
+  const asp=det.asp, blobs=det.blobs;
+  const BL=Math.max(det.board[2]-det.board[0], (det.board[3]-det.board[1])*asp);
+  const P=parts.filter(p=>p.box && !p.moved).map(p=>{
+    const c=[p.box[0]+p.box[2]/2, (p.box[1]+p.box[3]/2)*asp], a=p.box[2]*p.box[3]*asp, sz=Math.max(p.box[2], p.box[3]*asp);
+    const R=Math.min(Math.max(sz*2.5, BL*0.08), BL*0.15), v=[];
+    blobs.forEach(b=>{
+      const bc=[b.box[0]+b.box[2]/2, (b.box[1]+b.box[3]/2)*asp], r=b.box[2]*b.box[3]*asp/Math.max(1e-6,a);
+      if(r<0.06 || r>4) return;
+      const d=[bc[0]-c[0], bc[1]-c[1]]; if(Math.hypot(d[0],d[1])<R) v.push(d);
+    });
+    return {p, c, v};
+  });
+  const sizes=P.map(o=>Math.max(o.p.box[2], o.p.box[3]*asp)).sort((x,y)=>x-y);
+  const tol=Math.max(BL*0.008, (sizes[sizes.length>>1]||BL*0.03)*0.35), NR=BL*0.2;
+  const shifted=new Map();
+  P.forEach(o=>{
+    const nb=P.filter(q=>q!==o && Math.hypot(q.c[0]-o.c[0], q.c[1]-o.c[1])<NR);
+    if(nb.length<3) return;
+    const votes=d=>nb.reduce((n,q)=>n+(q.v.some(e=>Math.abs(e[0]-d[0])<tol && Math.abs(e[1]-d[1])<tol)?1:0),0);
+    let best=null, bv=-1;
+    o.v.forEach(d=>{ const n=votes(d)-Math.hypot(d[0],d[1])/BL; if(n>bv){ bv=n; best=d; } });
+    const zero=votes([0,0]);
+    // only shift when clearly more neighbours agree with the shift than with leaving parts where they are
+    if(best && bv>=Math.max(3, nb.length*0.4) && bv>zero+1)
+      shifted.set(o.p.id, {...o.p, box:[o.p.box[0]+best[0], o.p.box[1]+best[1]/asp, o.p.box[2], o.p.box[3]]});
+  });
+  return matchBlobs(parts.map(p=>shifted.get(p.id)||p), det);
+}
+function matchBlobs(parts, det){
+  const asp=det.asp, blobs=det.blobs;
+  const bl=Math.max(det.board[2]-det.board[0], (det.board[3]-det.board[1])*asp);
+  const C=b=>[b[0]+b[2]/2, (b[1]+b[3]/2)*asp], A=b=>b[2]*b[3]*asp;
+  const taken=new Set(), pairs=[];
+  parts.forEach(p=>{
+    if(!p.box) return;
+    const pc=C(p.box), pa=A(p.box), pd=Math.max(p.box[2], p.box[3]*asp);
+    blobs.forEach((b,j)=>{
+      const bc=C(b.box), dist=Math.hypot(bc[0]-pc[0], bc[1]-pc[1]);
+      if(p.moved){ if(b.box[0]<=p.box[0]+p.box[2]/2 && b.box[0]+b.box[2]>=p.box[0]+p.box[2]/2 && b.box[1]<=p.box[1]+p.box[3]/2 && b.box[1]+b.box[3]>=p.box[1]+p.box[3]/2) taken.add(j); return; }
+      const D=Math.max(pd*1.1, bl*0.05);
+      if(dist>D) return;
+      const ratio=A(b.box)/Math.max(1e-6,pa);
+      if(ratio<0.06 || ratio>4) return;
+      pairs.push({id:p.id, j, pc, d:[bc[0]-pc[0], (bc[1]-pc[1])/asp], s: dist/D + 0.35*Math.abs(Math.log(ratio)) + (b.fill<0.35?0.3:0)});
+    });
+  });
+  pairs.sort((a,b)=>a.s-b.s);
+  const done=new Set(), plan=[];
+  for(const q of pairs){
+    if(done.has(q.id) || taken.has(q.j)) continue;
+    done.add(q.id); taken.add(q.j);
+    const b=blobs[q.j].box, pad=1.5;
+    plan.push({id:q.id, s:q.s, pc:q.pc, d:q.d, box:[b[0]-pad, b[1]-pad/asp, b[2]+pad*2, b[3]+pad*2/asp].map(v=>Math.round(v))});
+  }
+  return plan;
+}
+
+function setBoxes(list){
+  list.forEach(({id, box})=>{
+    const p=S.scan?.components.find(c=>c.id===id); if(p) p.box=box.slice();
+    const rp=asArray(S.raw?.components).find(c=>c.id===id); if(rp) rp.box=box.slice();
+  });
+}
+
+/* Snap every part that was not moved by hand. quiet: called after a scan, so no toast of its own. */
+function snapParts(quiet=false){
+  if(!S.scan || !S.fullCanvas) return 0;
+  let det;
+  try{ det=detectBlobs(); }catch(e){ det=null; }
+  if(!det || det.error){
+    if(!quiet) toast(det?.error==='board-colour' ? 'Snap works on coloured boards (green, blue, red) — this board colour was not recognised.' : 'Could not find the board edges in this photo, so nothing was snapped.');
+    return 0;
+  }
+  const plan=planSnap(S.scan.components, det).filter(q=>{
+    const p=S.scan.components.find(c=>c.id===q.id);
+    return p && q.box.some((v,i)=>Math.abs(v-p.box[i])>1);
+  });
+  if(plan.length){
+    const before=plan.map(q=>({id:q.id, box:S.scan.components.find(c=>c.id===q.id).box.slice()}));
+    (S.moveUndo=S.moveUndo||[]).push({batch:before});
+    setBoxes(plan);
+    if(S.raw) S.raw.snapped=true;
+    renderOverlay(); saveCurrent();
+    $('tgUndoMove').classList.toggle('hidden', !S.moveMode || !S.moveUndo.length);
+  }
+  if(!quiet) toast(plan.length ? `Snapped ${plan.length} part${plan.length>1?'s':''} onto the board — “↶ Undo move” in Fix positions puts them back` : 'Every part is already on its spot');
+  return plan.length;
+}
+
 /* ---------- fix positions: drag a label or marker onto the right part ----------
    The part keeps its size and moves by the distance dragged. On the solder side the new spot is
    mapped back through the alignment, so the fix shows on both sides. Fixes are saved with the scan. */
@@ -2637,7 +2836,10 @@ $('partSearch').oninput=renderList;
 $('legend').onclick=e=>{ const c=e.target.closest('[data-sec]'); if(!c) return; const id=c.dataset.sec||null; S.filter = (id && S.filter!==id) ? id : null; refresh(); };
 $('tgAdd').onclick=()=>{ setMoveMode(false); setAddMode(!S.addMode); };
 $('tgMove').onclick=()=>setMoveMode(!S.moveMode);
-$('tgUndoMove').onclick=()=>{ const u=(S.moveUndo||[]).pop(); if(u) movePart(u.id, u.box, false); };
+$('tgUndoMove').onclick=()=>{ const u=(S.moveUndo||[]).pop(); if(!u) return;
+  if(u.batch){ setBoxes(u.batch); renderOverlay(); saveCurrent(); $('tgUndoMove').classList.toggle('hidden', !S.moveMode || !S.moveUndo.length); }
+  else movePart(u.id, u.box, false); };
+$('tgSnap').onclick=()=>snapParts(false);
 $('detailedChk').checked = store.get('detailed','0')==='1';
 $('detailedChk').onchange=e=>store.set('detailed', e.target.checked?'1':'0');
 let tapTimer=null, lastTap=null;
@@ -2702,6 +2904,7 @@ $('alSave').onclick=saveAlign;
 
 refreshHint();
 renderSaved();
+if(location.hostname==='127.0.0.1') window.__bs={S, detectBlobs, planSnap, matchBlobs, snapParts, toCanvas, loadImage};   // test hook, local only
 if('serviceWorker' in navigator && (location.protocol==='https:' || location.hostname==='127.0.0.1' || location.hostname==='localhost')) navigator.serviceWorker.register('sw.js').catch(()=>{});
 })();
 </script>
