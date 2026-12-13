@@ -149,6 +149,8 @@
   .symlabel.rt{transform:translate(3px,-50%);text-align:left}
   .symlabel.mid{transform:translate(-50%,-50%)}
   .symlabel.crowded{opacity:.5}
+  .sym .grp *,.symh .grp *{stroke-dasharray:5 4}
+  .sym .lowc{stroke-opacity:.6}
   .symlabel .r{display:inline-block}
   .symlabel.sel{color:#ffd60a;z-index:5}
   .solderrow{display:flex;gap:10px;margin-top:10px}
@@ -2080,6 +2082,8 @@ function symKind(p){
 function shortVal(p){
   let v=String(p.value||'').replace(/\(.*?\)/g,'').replace(/(\d)\s+(?=[pnuµmkMGΩVAFHW%])/g,'$1').replace(/\s+/g,' ').trim();
   if(!v && p.markings && p.readable!==false) v=String(p.markings).trim();
+  const norm=x=>String(x||'').toUpperCase().replace(/[^A-Z0-9]/g,'');
+  if(norm(v) && norm(v)===norm(p.ref)) v='';                      // don't repeat the reference as the value
   return v.length>12 ? v.slice(0,11)+'…' : v;
 }
 /* Shape of a symbol in its own frame: leads along x from -L/2 to +L/2, centred on 0 */
@@ -2115,7 +2119,7 @@ function symShape(k, L, T){
       return {svg: ln(-h,0,-g,0)+ln(g,0,h,0)+ln(-g,-ph/2,-g,ph/2)+ln(g,-ph/2,g,ph/2)+`<rect x="${f(-bw/2)}" y="${f(-ph*0.6)}" width="${f(bw)}" height="${f(ph*1.2)}"/>`, half:ph*0.6};
     }
     case 'trans': {
-      const R=Math.max(L,T)*0.5, bx=-R*0.3;
+      const R=Math.max(Math.min(L,T)*0.55, L*0.3), bx=-R*0.3;   // from the smaller side, so a loose box can't make a giant circle
       return {svg:`<circle r="${f(R)}"/>`+ln(-R,0,bx,0)+ln(bx,-R*0.5,bx,R*0.5)+ln(bx,-R*0.2,R*0.42,-R*0.72)+ln(bx,R*0.2,R*0.42,R*0.72)
         +`<path d="M${f(R*0.12)} ${f(R*0.62)} L${f(R*0.42)} ${f(R*0.72)} L${f(R*0.3)} ${f(R*0.42)}"/>`, half:R};
     }
@@ -2124,11 +2128,26 @@ function symShape(k, L, T){
 }
 /* Where a part's symbol goes on the current view: two-lead parts lie along the long side of
    their box; on the solder side the lead ends are mapped through the alignment. */
-function symGeom(p, asp){
-  const b=p.box, k=symKind(p), A=pt=>{ const m=mapPt(pt); return [m[0], m[1]*asp]; };
+/* The AI sometimes lists several small parts as one entry ("R17/R18", "SMD resistor cluster").
+   Those are drawn as a dashed outline, not as one big symbol that would look like a single part. */
+function isGroup(p){
+  return /[\/,&+]|\band\b|\d\s*[-–]\s*[A-Z]*\d/i.test(String(p.ref||'')) ||
+    /cluster|group|array|network|several|multiple|various|bank of/i.test(`${p.name||''} ${p.type||''}`);
+}
+const longSide = b => Math.max(b[2], b[3]*(S.topAsp||1));
+/* Typical size of a two-lead part on this board, so one badly oversized box can't draw a giant symbol */
+function symSizeCap(){
+  const ls=(S.scan?.components||[]).filter(p=>p.box && !isGroup(p) && symKind(p)!=='box').map(p=>longSide(p.box)).sort((a,b)=>a-b);
+  if(ls.length<4) return Infinity;
+  return Math.max(25, ls[Math.floor(ls.length/2)]*2.5);
+}
+function symGeom(p, asp, cap=Infinity){
+  let b=p.box; const k=isGroup(p)?'group':symKind(p), A=pt=>{ const m=mapPt(pt); return [m[0], m[1]*asp]; };
   const c0=ctr(b), c=A(c0);
   if(!inView(c[0], c[1]/asp)) return null;
-  if(k==='box') return {shape:`<polygon points="${ptsAttr(corners(b).map(A))}"/>`, lx:c[0], ly:c[1], cx:c[0], cy:c[1], pos:'mid'};
+  if(k==='box' || k==='group') return {shape:`<polygon points="${ptsAttr(corners(b).map(A))}"/>`, lx:c[0], ly:c[1], cx:c[0], cy:c[1], pos:'mid', group:k==='group'};
+  const capK = k==='ecap' ? cap*1.4 : cap, ls=longSide(b);
+  if(ls>capK){ const f=capK/ls, w=b[2]*f, h=b[3]*f; b=[c0[0]-w/2, c0[1]-h/2, w, h]; }   // shrink about its centre
   const horiz = b[2] >= b[3]*(S.topAsp||1);
   const e1=horiz?[b[0],c0[1]]:[c0[0],b[1]], e2=horiz?[b[0]+b[2],c0[1]]:[c0[0],b[1]+b[3]];
   const s1=horiz?[c0[0],b[1]]:[b[0],c0[1]], s2=horiz?[c0[0],b[1]+b[3]]:[b[0]+b[2],c0[1]];
@@ -2141,18 +2160,20 @@ function symGeom(p, asp){
   const isH=Math.abs(Math.cos(ang))>=0.7;
   let nx=-Math.sin(ang), ny=Math.cos(ang);                           // label goes above, or to the right
   if(isH ? ny>0 : nx<0){ nx=-nx; ny=-ny; }
-  return {shape:sh.svg, tf:`translate(${c[0].toFixed(1)} ${c[1].toFixed(1)}) rotate(${(ang*180/Math.PI).toFixed(1)})`,
+  return {shape:sh.svg, group:false, tf:`translate(${c[0].toFixed(1)} ${c[1].toFixed(1)}) rotate(${(ang*180/Math.PI).toFixed(1)})`,
     lx:c[0]+nx*sh.half, ly:c[1]+ny*sh.half, cx:c[0], cy:c[1], pos:isH?'up':'rt'};
 }
 function renderSymbols(){
   const svg=$('symbols'), asp=viewAsp(), r=S.scan;
   svg.setAttribute('viewBox', `0 0 1000 ${(1000*asp).toFixed(1)}`);
   let body='', sel='', lab='';
+  const cap=symSizeCap();
   r.components.forEach(p=>{
     if(S.filter && p.section_id!==S.filter) return;
     if(!p.box) return;
-    const g=symGeom(p, asp); if(!g) return;
-    const shape=`<g data-part="${esc(p.id)}"${g.tf?` transform="${g.tf}"`:''}>${g.shape}</g>`;
+    const g=symGeom(p, asp, cap); if(!g) return;
+    const cls=[g.group?'grp':'', p.confidence==='low'?'lowc':''].filter(Boolean).join(' ');
+    const shape=`<g data-part="${esc(p.id)}"${cls?` class="${cls}"`:''}${g.tf?` transform="${g.tf}"`:''}>${g.shape}</g>`;
     if(S.selected===p.id) sel+=shape; else body+=shape;
     const ax=g.lx/10, ay=g.ly/(10*asp), t2=shortVal(p);
     if(ax<0||ax>100||ay<0||ay>100) return;
