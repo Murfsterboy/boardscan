@@ -134,6 +134,39 @@
   .ackrow input{width:20px;height:20px;flex:none;margin-top:1px;accent-color:var(--accent)}
   #ffResume{position:fixed;right:14px;bottom:20px;z-index:30;border-radius:999px;box-shadow:0 6px 20px rgba(0,0,0,.45)}
   .linkbtn{background:none;border:none;color:var(--muted);text-decoration:underline;font-size:13px;padding:8px 0;display:block;margin:6px auto 0}
+  /* solder side & schematic symbols */
+  .board canvas.ghost{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+  #symbols{pointer-events:none}
+  .sym,.symh{fill:none;stroke-linecap:round;stroke-linejoin:round}
+  .sym *,.symh *{vector-effect:non-scaling-stroke}
+  .symh{stroke:#000;stroke-opacity:.75;stroke-width:4.5px}
+  .sym{stroke:#fff;stroke-width:1.7px}
+  .sym.selsym{stroke:#ffd60a;stroke-width:2.6px}
+  .sym [data-part]{pointer-events:visibleStroke;cursor:pointer}
+  .symlabel{position:absolute;font:700 10px/1.05 system-ui;color:#fff;text-shadow:0 0 2px #000,0 0 2px #000,0 0 3px #000;white-space:nowrap;cursor:pointer;text-align:center;padding:1px 2px}
+  .symlabel small{display:block;font-size:9px;font-weight:600;opacity:.92}
+  .symlabel.up{transform:translate(-50%,-100%)}
+  .symlabel.rt{transform:translate(3px,-50%);text-align:left}
+  .symlabel.mid{transform:translate(-50%,-50%)}
+  .symlabel.sel{color:#ffd60a;z-index:5}
+  .solderrow{display:flex;gap:10px;margin-top:10px}
+  .solderrow .btn{flex:1}
+  .alpanels{display:grid;gap:10px;margin-top:8px}
+  @media(min-width:760px){.alpanels{grid-template-columns:1fr 1fr}}
+  .alpanel{border:2px solid var(--line);border-radius:12px;padding:6px}
+  .alpanel.active{border-color:var(--accent)}
+  .alpanel .scroller{max-height:42vh}
+  .alhead{display:flex;align-items:center;gap:8px;font-size:13px;margin:0 0 6px}
+  .alhead b{flex:1}
+  .alboard{cursor:crosshair}
+  .alboard.flipH img{transform:scaleX(-1)}
+  .alboard.flipV img{transform:scaleY(-1)}
+  .amark{position:absolute;width:20px;height:20px;margin:-10px 0 0 -10px;border:2.5px solid;border-radius:50%;pointer-events:none;box-shadow:0 0 0 1.5px rgba(0,0,0,.7),inset 0 0 0 1.5px rgba(0,0,0,.7)}
+  .amark span{position:absolute;left:13px;top:-15px;min-width:16px;height:16px;border-radius:8px;color:#000;font:800 10px/16px system-ui;text-align:center;padding:0 3px;box-shadow:0 0 0 1px #000}
+  .outline{fill:none;stroke:#fff;stroke-width:1.4px;vector-effect:non-scaling-stroke}
+  .outline.edge{stroke:var(--accent);stroke-width:2px;stroke-dasharray:6 4}
+  input[type=range]{width:100%;accent-color:var(--accent)}
+  .toggle:disabled{opacity:.4}
 </style>
 </head>
 <body>
@@ -222,20 +255,31 @@
       <div class="viewer-tools">
         <button class="toggle on" id="tgSections">Sections</button>
         <button class="toggle on" id="tgParts">Parts</button>
+        <button class="toggle" id="tgSym">Symbols</button>
         <button class="toggle" id="tgAdd">＋ Add part</button>
+        <button class="toggle hidden" id="tgSide">⇆ Solder side</button>
+        <button class="toggle hidden" id="tgGhost">See-through</button>
         <span style="flex:1"></span>
         <button class="toggle" id="zoomLbl" title="Tap to reset zoom">100%</button>
       </div>
       <div class="scroller" id="scroller">
         <div class="board" id="board">
           <img id="boardImg" alt="Circuit board">
+          <canvas class="ghost hidden" id="ghostCv"></canvas>
           <svg id="overlay" viewBox="0 0 1000 1000" preserveAspectRatio="none"></svg>
+          <svg id="symbols" viewBox="0 0 1000 1000"></svg>
           <div id="labels"></div>
         </div>
       </div>
       <div class="warnbox small hidden" id="addHint" style="margin:0 0 8px">Tap the missed part on the photo (zoom in first for small parts). Tap ＋ Add part again to cancel.</div>
       <p class="small" id="placeNote" style="margin:8px 0 0;color:var(--warn)"></p>
-      <p class="small muted" style="margin:8px 0 0">Pinch or double-tap to zoom, drag to move. Tap a numbered marker or a part in the list. Turn Parts off to see section names.</p>
+      <p class="small muted" style="margin:8px 0 0">Pinch or double-tap to zoom, drag to move. Tap a numbered marker or a part in the list. Turn Parts off to see section names. Symbols draws each part as a schematic symbol with its reference and value.</p>
+      <div class="solderrow">
+        <button class="btn" id="solderAdd">🔄 Add solder-side photo</button>
+        <button class="btn hidden" id="solderRealign">✥ Re-align</button>
+      </div>
+      <p class="small muted" style="margin:6px 0 0" id="solderHint">Photograph the underside too, to see every part marked on its pads — no schematic needed.</p>
+      <input type="file" id="solderInput" accept="image/*" class="hidden">
     </div>
 
     <div class="card" id="ffCard">
@@ -262,6 +306,40 @@
       <input type="text" class="search" id="partSearch" placeholder="Search parts, e.g. capacitor, U3, 7805">
       <div id="partList"></div>
     </div>
+  </section>
+
+  <!-- SOLDER-SIDE ALIGNMENT -->
+  <section id="alignView" class="hidden">
+    <div class="card">
+      <h2>Line up the solder side</h2>
+      <p class="small muted" style="margin-top:0">Pick spots you can see on <b>both</b> sides: board corners, mounting holes, or the legs of big parts. Tap a spot on the component side, then the <b>same spot</b> on the solder side. 4 points is enough — spread them out towards the corners. Pinch or use the % button to zoom for accuracy.</p>
+      <div class="warnbox small" id="alStep"></div>
+      <div class="viewer-tools" style="margin-top:10px">
+        <button class="toggle" id="alUndo">↶ Undo</button>
+        <button class="toggle" id="alClear">Clear points</button>
+        <span style="flex:1"></span>
+        <button class="toggle" id="alFlip" title="Flip the component-side picture so it looks like the solder side. Only changes the display."></button>
+      </div>
+      <div class="alpanels">
+        <div class="alpanel" id="alTopP">
+          <div class="alhead"><b>Component side</b><span class="muted small" id="alFlipNote"></span><button class="toggle" id="alTopZ">100%</button></div>
+          <div class="scroller" id="alTopSc"><div class="board alboard" id="alTop"><img id="alTopImg" alt="Component side"><div id="alTopM"></div></div></div>
+        </div>
+        <div class="alpanel" id="alBotP">
+          <div class="alhead"><b>Solder side</b><button class="toggle" id="alBotZ">100%</button></div>
+          <div class="scroller" id="alBotSc"><div class="board alboard" id="alBot"><img id="alBotImg" alt="Solder side"><div id="alBotM"></div></div></div>
+        </div>
+      </div>
+    </div>
+    <div class="card hidden" id="alCheck">
+      <h2>Check the fit</h2>
+      <p class="small muted" style="margin-top:0">The component side is laid over the solder side. The dashed line should follow the board edge and the white outlines should sit over each part's pads. If not, undo a point or add more.</p>
+      <div id="alFit" class="small"></div>
+      <label for="alOpacity">See-through amount</label>
+      <input type="range" id="alOpacity" min="0" max="100" value="50">
+      <div class="scroller" style="margin-top:8px"><div class="board" id="alChk"><img id="alChkImg" alt="Alignment check"><canvas class="ghost" id="alGhost"></canvas><svg id="alChkSvg" viewBox="0 0 1000 1000" preserveAspectRatio="none"></svg></div></div>
+    </div>
+    <div class="card"><div class="btnrow" style="margin-top:0"><button class="btn" id="alCancel">Cancel</button><button class="btn primary" id="alSave" disabled>Use this alignment</button></div></div>
   </section>
 
   <details class="card small hidden" id="rawCard"><summary class="muted">Raw scan result (for troubleshooting)</summary>
@@ -340,7 +418,8 @@ const SEC = {
 const secColour = t => (SEC[t]||SEC.other).c;
 
 /* ---------- state ---------- */
-const S = {scan:null, fullCanvas:null, selected:null, filter:null, showSec:true, showParts:true, zoom:1, demo:false, details:{}, faults:{}, ff:null};
+const S = {scan:null, fullCanvas:null, selected:null, filter:null, showSec:true, showParts:true, zoom:1, demo:false, details:{}, faults:{}, ff:null,
+  side:'top', solder:null, solderCanvas:null, solderAsp:1, topAsp:1, topURL:'', ghost:0, showSym:false};
 const store = {
   get(k,d){ try{ const v=localStorage.getItem('boardscan.'+k); return v===null?d:v; }catch(e){ return d; } },
   set(k,v){ try{ localStorage.setItem('boardscan.'+k,v); }catch(e){} }
@@ -352,7 +431,7 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt
 
 function show(view){
   const rc=document.getElementById('rawCard'); if(rc) rc.classList.toggle('hidden', view!=='resultView' || !S.raw);
-  ['startView','checkView','scanView','errorView','resultView'].forEach(v => $(v).classList.toggle('hidden', v!==view));
+  ['startView','checkView','scanView','errorView','resultView','alignView'].forEach(v => $(v).classList.toggle('hidden', v!==view));
   $('newBtn').classList.toggle('hidden', view==='startView');
   window.scrollTo(0,0);
   updateResume();
@@ -372,8 +451,8 @@ function toCanvas(img, maxEdge){
 }
 const b64 = (canvas, q=0.85) => canvas.toDataURL('image/jpeg', q).split(',')[1];
 
-function cropCanvas(box, maxEdge=800){
-  const src = S.fullCanvas; if(!src || !box) return null;
+function cropCanvas(box, maxEdge=800, src=S.fullCanvas){
+  if(!src || !box) return null;
   let [x,y,w,h] = box.map(Number);
   const W=src.width, H=src.height;
   let px=x/1000*W, py=y/1000*H, pw=w/1000*W, ph=h/1000*H;
@@ -829,6 +908,7 @@ async function runScan(img, url){
   keepAwake(true);
   try{
     S.fullCanvas = toCanvas(img, 3200);
+    resetSolder(); S.topURL = url; S.topAsp = S.fullCanvas.height/S.fullCanvas.width;
     const scanCanvas = toCanvas(img, 1568);
     S.imageData = toCanvas(S.fullCanvas, 2000).toDataURL('image/jpeg', .85);
     S.thumb = toCanvas(S.fullCanvas, 160).toDataURL('image/jpeg', .7);
@@ -1012,7 +1092,7 @@ function renderResult(){
   $('qualityBox').innerHTML = (q.rating && q.rating!=='good') ? `<div class="warnbox small"><b>Photo quality: ${esc(q.rating)}.</b> ${esc(q.advice)}</div>` : '';
   $('safetyCard').classList.toggle('hidden', !r.safety_notes.length);
   $('safetyList').innerHTML = r.safety_notes.map(n=>`<li>${esc(n)}</li>`).join('');
-  renderLegend(); renderOverlay(); renderList();
+  renderLegend(); setSide(S.side); renderList();
   renderPlaceNote();
   try{ $('rawData').textContent=JSON.stringify(S.raw ?? r, null, 2); }catch(e){}
   setAddMode(false);
@@ -1055,33 +1135,40 @@ function renderSecCard(){
   if(dbg) $('copySecDbg').onclick=()=>{ try{ navigator.clipboard.writeText(dbg); $('copySecDbg').textContent='Copied'; }catch(e){} };
 }
 
+/* Everything is stored in component-side coordinates (0–1000). On the solder side each point
+   is mapped through the alignment (a homography), so boxes become four-cornered polygons. */
 function renderOverlay(){
   const svg=$('overlay'), labels=$('labels'); const r=S.scan;
   let h='';
   if(S.showSec) r.sections.forEach(s=>{
     if(!s.box) return;
-    const [x,y,w,hh]=s.box, c=secColour(s.type), dim=S.filter&&S.filter!==s.id;
-    h+=`<rect class="sec-rect ${dim?'dim':''}" data-sec="${esc(s.id)}" x="${x}" y="${y}" width="${w}" height="${hh}" rx="4" fill="${c}" fill-opacity="${S.filter===s.id?0.28:0.16}" stroke="${c}" ${s.hazard==='danger'?'stroke-dasharray="6 4"':''}/>`;
+    const c=secColour(s.type), dim=S.filter&&S.filter!==s.id;
+    h+=`<polygon class="sec-rect ${dim?'dim':''}" data-sec="${esc(s.id)}" points="${ptsAttr(quad(s.box))}" fill="${c}" fill-opacity="${S.filter===s.id?0.28:0.16}" stroke="${c}" ${s.hazard==='danger'?'stroke-dasharray="6 4"':''}/>`;
   });
   if(S.showParts) r.components.forEach(p=>{
     if(S.filter && p.section_id!==S.filter) return;
     if(!p.box || S.selected!==p.id) return;
-    const [x,y,w,hh]=p.box;
-    h+=`<rect class="part-rect ${S.selected===p.id?'sel':''}" data-part="${esc(p.id)}" x="${x}" y="${y}" width="${w}" height="${hh}" rx="2" stroke="${partColour(p)}"/>`;
+    h+=`<polygon class="part-rect sel" data-part="${esc(p.id)}" points="${ptsAttr(quad(p.box))}" stroke="${partColour(p)}"/>`;
   });
   svg.innerHTML=h;
   let l='';
   if(S.showSec && (!S.showParts || S.filter)) r.sections.forEach(s=>{
     if(S.filter&&S.filter!==s.id) return;
     if(!s.box) return;
-    l+=`<div class="seclabel" style="left:${s.box[0]/10}%;top:${s.box[1]/10}%;background:${secColour(s.type)}">${esc(s.name)}</div>`;
+    const q=quad(s.box), x=clamp1000(Math.min(...q.map(p=>p[0]))), y=clamp1000(Math.min(...q.map(p=>p[1])));
+    l+=`<div class="seclabel" style="left:${x/10}%;top:${y/10}%;background:${secColour(s.type)}">${esc(s.name)}</div>`;
   });
-  if(S.showParts) r.components.forEach(p=>{
-    if(S.filter && p.section_id!==S.filter) return;
-    if(!p.box) return;
-    const cx=(p.box[0]+p.box[2]/2)/10, cy=(p.box[1]+p.box[3]/2)/10;
-    l+=`<div class="pin ${S.selected===p.id?'sel':''}" data-part="${esc(p.id)}" style="left:${cx}%;top:${cy}%;background:${partColour(p)}">${p._n}</div>`;
-  });
+  if(S.showParts && S.showSym) l+=renderSymbols();
+  else {
+    $('symbols').innerHTML='';
+    if(S.showParts) r.components.forEach(p=>{
+      if(S.filter && p.section_id!==S.filter) return;
+      if(!p.box) return;
+      const [cx,cy]=mapPt(ctr(p.box));
+      if(!inView(cx,cy)) return;
+      l+=`<div class="pin ${S.selected===p.id?'sel':''}" data-part="${esc(p.id)}" style="left:${cx/10}%;top:${cy/10}%;background:${partColour(p)}">${p._n}</div>`;
+    });
+  }
   labels.innerHTML=l;
 }
 
@@ -1118,8 +1205,8 @@ function focusPart(p){
   if(!p.box) return;
   if(S.zoom<2) setZoom(2.5);
   requestAnimationFrame(()=>{
-    const sc=$('scroller'), b=$('board');
-    const cx=(p.box[0]+p.box[2]/2)/1000*b.clientWidth, cy=(p.box[1]+p.box[3]/2)/1000*b.clientHeight;
+    const sc=$('scroller'), b=$('board'), m=mapPt(ctr(p.box));
+    const cx=m[0]/1000*b.clientWidth, cy=m[1]/1000*b.clientHeight;
     sc.scrollTo({left:cx-sc.clientWidth/2, top:cy-sc.clientHeight/2, behavior:'smooth'});
   });
 }
@@ -1169,8 +1256,15 @@ function openPart(p){
   const crop=cropCanvas(p.box,700);
   const kv=[['Markings', p.markings||(p.readable===false?'Not readable in photo':'—')],['Value',p.value],['Package',p.package],['Type',(p.type||'').replace(/_/g,' ')]].filter(x=>x[1]);
   const hz = sec && sec.hazard==='danger' ? `<div class="errbox small" style="margin-top:10px"><b>Mains-side part.</b> Only test with the board unplugged and the bulk capacitor discharged.</div>`:'';
+  let under=null;
+  if(S.solder?.H && S.solderCanvas && p.box){
+    const q=quadH(p.box, S.solder.H), xs=q.map(v=>v[0]), ys=q.map(v=>v[1]);
+    const x0=Math.min(...xs), y0=Math.min(...ys);
+    if(x0<1000 && y0<1000 && Math.max(...xs)>0 && Math.max(...ys)>0) under=cropCanvas([x0,y0,Math.max(...xs)-x0,Math.max(...ys)-y0], 600, S.solderCanvas);
+  }
   $('pBody').innerHTML = `
     ${crop?`<img class="crop" src="${crop.toDataURL('image/jpeg',.9)}" alt="Close-up">`:''}
+    ${under?`<div class="small muted">Underside — its pads on the solder side</div><img class="crop" style="max-height:170px" src="${under.toDataURL('image/jpeg',.88)}" alt="Solder side close-up">`:''}
     ${hz}
     <h4>Role on this board</h4><div>${esc(p.role)}</div>
     <h4>From the scan</h4><div class="kv">${kv.map(([k,v])=>`<div>${esc(k)}</div><div>${esc(v)}</div>`).join('')}</div>
@@ -1764,9 +1858,392 @@ function runDemo(){
   S.scanToken=0; S.partsLoading=false; S.scanning=false;
   S.demo=true; S.details={}; S.raw=null; S.title=''; S.currentId=null; S.faults={}; S.ff=null; closeFF();
   const url=demoSVG();
+  resetSolder(); S.topURL=url; S.topAsp=0.7;
   $('boardImg').src=url;
   loadImage(url).then(img=>{ S.fullCanvas=toCanvas(img,2000); }).catch(()=>{});
-  S.scan=demoData(); renderResult();
+  S.scan=demoData();
+  // a ready-made solder side, so the overlay can be tried without a proxy
+  const surl=demoSolderSVG(S.scan.components);
+  const pts=[{a:[0,0],b:[1000,0]},{a:[1000,0],b:[0,0]},{a:[1000,1000],b:[0,1000]},{a:[0,1000],b:[1000,1000]}];
+  const H=solveH(pts);
+  S.solder={image:surl, pts, flip:'h', H, Hi:invH(H)}; S.solderAsp=0.7;
+  loadImage(surl).then(img=>{ S.solderCanvas=toCanvas(img,2000); }).catch(()=>{});
+  renderResult();
+}
+
+/* Demo solder side: the demo board mirrored, showing only pads and copper tracks */
+function demoSolderSVG(comps){
+  const W=1000, H=700, X=x=>W-x, Y=y=>y*0.7, pads=[];
+  comps.forEach(p=>{
+    const b=p.box; if(!b) return;
+    const k=symKind(p), cx=b[0]+b[2]/2, cy=b[1]+b[3]/2, horiz=b[2]>=b[3]*0.7; let pp=[];
+    if(k==='box'){
+      const n=Math.max(2,Math.min(8,Math.round(Math.max(b[2],b[3]*0.7)/28)));
+      for(let i=0;i<n;i++){ const t=(i+0.5)/n;
+        if(horiz) pp.push([b[0]+t*b[2],b[1]+b[3]*0.12],[b[0]+t*b[2],b[1]+b[3]*0.88]);
+        else pp.push([b[0]+b[2]*0.15,b[1]+t*b[3]],[b[0]+b[2]*0.85,b[1]+t*b[3]]); }
+    } else if(k==='trans'){
+      for(let i=0;i<3;i++){ const t=(i+0.5)/3; pp.push(horiz?[b[0]+t*b[2],cy]:[cx,b[1]+t*b[3]]); }
+    } else pp = horiz?[[b[0]+b[2]*0.06,cy],[b[0]+b[2]*0.94,cy]]:[[cx,b[1]+b[3]*0.06],[cx,b[1]+b[3]*0.94]];
+    pads.push(pp.map(([x,y])=>[X(x),Y(y)]));
+  });
+  let s=`<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}"><rect width="${W}" height="${H}" fill="#3f7f4e"/>`+
+    `<rect x="${W-530}" y="40" width="10" height="620" fill="#173322"/><g fill="none" stroke="#c99a4a" stroke-width="7" stroke-linecap="round" stroke-linejoin="round" opacity=".9">`;
+  for(let i=0;i<pads.length-1;i++){
+    const a=pads[i][pads[i].length-1], c=pads[i+1][0];
+    if(Math.abs(a[0]-c[0])+Math.abs(a[1]-c[1])>420) continue;
+    s+=`<path d="M${a[0].toFixed(0)} ${a[1].toFixed(0)} H${c[0].toFixed(0)} V${c[1].toFixed(0)}"/>`;
+  }
+  s+='</g>';
+  pads.flat().forEach(([x,y])=>{ s+=`<circle cx="${x.toFixed(0)}" cy="${y.toFixed(0)}" r="8" fill="#d6d6d6" stroke="#8d8d8d" stroke-width="2"/><circle cx="${x.toFixed(0)}" cy="${y.toFixed(0)}" r="2.5" fill="#333"/>`; });
+  return 'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(s+'</svg>');
+}
+
+/* ---------- geometry: lining up the solder side ----------
+   The alignment is a homography: a 3×3 projective transform that maps a point on the
+   component-side photo to the same physical spot on the solder-side photo. It handles the
+   mirror (flipping the board over), rotation, scale and camera tilt in one go. Both photos
+   use 0–1000 units across and down. h = [h0..h7] with h8 = 1, in 0–1 units. */
+function solveLinear(M, rhs){          // Gaussian elimination with partial pivoting
+  const n=rhs.length, A=M.map((r,i)=>[...r, rhs[i]]);
+  for(let c=0;c<n;c++){
+    let piv=c; for(let r=c+1;r<n;r++) if(Math.abs(A[r][c])>Math.abs(A[piv][c])) piv=r;
+    if(Math.abs(A[piv][c])<1e-12) return null;
+    [A[c],A[piv]]=[A[piv],A[c]];
+    for(let r=0;r<n;r++){ if(r===c) continue; const f=A[r][c]/A[c][c]; if(f) for(let k=c;k<=n;k++) A[r][k]-=f*A[c][k]; }
+  }
+  return A.map((r,i)=>r[n]/r[i]);
+}
+function solveH(pairs){
+  const pts=(pairs||[]).filter(p=>p&&p.a&&p.b); if(pts.length<4) return null;
+  const rows=[], rhs=[];
+  for(const {a,b} of pts){
+    const x=a[0]/1000, y=a[1]/1000, u=b[0]/1000, v=b[1]/1000;
+    rows.push([x,y,1,0,0,0,-u*x,-u*y]); rhs.push(u);
+    rows.push([0,0,0,x,y,1,-v*x,-v*y]); rhs.push(v);
+  }
+  let h;
+  if(rows.length===8) h=solveLinear(rows, rhs);
+  else {                                // more than 4 points: least squares via the normal equations
+    const N=Array.from({length:8},()=>new Array(8).fill(0)), t=new Array(8).fill(0);
+    rows.forEach((r,k)=>{ for(let i=0;i<8;i++){ t[i]+=r[i]*rhs[k]; for(let j=0;j<8;j++) N[i][j]+=r[i]*r[j]; } });
+    h=solveLinear(N, t);
+  }
+  return h && h.every(isFinite) ? h : null;
+}
+const hW = (h,[x,y]) => h[6]*x/1000 + h[7]*y/1000 + 1;
+function applyH(h,[x,y]){
+  const X=x/1000, Y=y/1000, w=h[6]*X+h[7]*Y+1;
+  return [(h[0]*X+h[1]*Y+h[2])/w*1000, (h[3]*X+h[4]*Y+h[5])/w*1000];
+}
+function invH(h){
+  if(!h) return null;
+  const [a,b,c,d,e,f,g,k]=h, i=1;
+  const A=e*i-f*k, B=-(d*i-f*g), C=d*k-e*g;
+  const det=a*A+b*B+c*C; if(Math.abs(det)<1e-12) return null;
+  const m=[A, -(b*i-c*k), b*f-c*e, B, a*i-c*g, -(a*f-c*d), C, -(a*k-b*g), a*e-b*d].map(v=>v/det);
+  return m.map(v=>v/m[8]).slice(0,8);
+}
+/* A usable alignment keeps the whole board on the same side of the "horizon" and stays in a sane range */
+function hSane(h){
+  if(!h) return false;
+  const pts=[[0,0],[1000,0],[1000,1000],[0,1000],[500,500]];
+  return pts.every(p=>hW(h,p)>0.05) && pts.every(p=>applyH(h,p).every(v=>v>-3000 && v<4000));
+}
+/* A real solder-side photo is a mirror image of the component side, so the map flips handedness */
+function hMirrors(h){
+  const c=applyH(h,[500,500]), dx=applyH(h,[510,500]), dy=applyH(h,[500,510]);
+  return ((dx[0]-c[0])*(dy[1]-c[1]) - (dx[1]-c[1])*(dy[0]-c[0])) < 0;
+}
+
+const onSolder = () => S.side==='solder' && !!S.solder?.H;
+const mapPt = pt => onSolder() ? applyH(S.solder.H, pt) : pt;
+const ctr = b => [b[0]+b[2]/2, b[1]+b[3]/2];
+const corners = b => [[b[0],b[1]],[b[0]+b[2],b[1]],[b[0]+b[2],b[1]+b[3]],[b[0],b[1]+b[3]]];
+const quadH = (b,h) => corners(b).map(p=>applyH(h,p));
+const quad = b => corners(b).map(mapPt);
+const ptsAttr = q => q.map(p=>p[0].toFixed(1)+','+p[1].toFixed(1)).join(' ');
+const clamp1000 = v => Math.max(0, Math.min(1000, v));
+const inView = (x,y) => x>=-5 && x<=1005 && y>=-5 && y<=1005;
+const viewAsp = () => (onSolder() ? S.solderAsp : S.topAsp) || 1;
+
+function resetSolder(){
+  S.solder=null; S.solderCanvas=null; S.solderAsp=1; S.side='top'; S._ghostKey=null; S._topSmall=null;
+}
+
+/* Warp the component-side photo onto the solder side's frame (for the see-through view).
+   Canvas 2D can only do affine transforms, so the image is cut into small triangles and each
+   is drawn with its own affine transform — close enough to the true perspective warp. */
+function warpInto(cv, src, h){
+  const g=cv.getContext('2d'); g.setTransform(1,0,0,1,0,0); g.clearRect(0,0,cv.width,cv.height);
+  if(!src || !h) return;
+  const N=24, sw=src.width, sh=src.height, dw=cv.width, dh=cv.height, P=[];
+  for(let j=0;j<=N;j++){ P[j]=[]; for(let i=0;i<=N;i++){
+    const pt=[i/N*1000, j/N*1000], m=applyH(h,pt);
+    P[j][i]={s:[i/N*sw, j/N*sh], d:[m[0]/1000*dw, m[1]/1000*dh], ok:hW(h,pt)>0.02};
+  }}
+  const tri=(a,b,c)=>{
+    if(!(a.ok&&b.ok&&c.ok)) return;
+    const [x0,y0]=a.s,[x1,y1]=b.s,[x2,y2]=c.s, [u0,v0]=a.d,[u1,v1]=b.d,[u2,v2]=c.d;
+    const den=x0*(y1-y2)+x1*(y2-y0)+x2*(y0-y1); if(!den) return;
+    const aff=(q0,q1,q2)=>[(q0*(y1-y2)+q1*(y2-y0)+q2*(y0-y1))/den, (q0*(x2-x1)+q1*(x0-x2)+q2*(x1-x0))/den,
+                           (q0*(x1*y2-x2*y1)+q1*(x2*y0-x0*y2)+q2*(x0*y1-x1*y0))/den];
+    const U=aff(u0,u1,u2), V=aff(v0,v1,v2);
+    // clip to the target triangle, grown by ~1px so neighbouring triangles meet without hairline gaps
+    const cx=(u0+u1+u2)/3, cy=(v0+v1+v2)/3, grow=([u,v])=>{ const dx=u-cx, dy=v-cy, l=Math.hypot(dx,dy)||1; return [u+dx/l, v+dy/l]; };
+    const q=[grow([u0,v0]),grow([u1,v1]),grow([u2,v2])];
+    g.save(); g.beginPath(); g.moveTo(q[0][0],q[0][1]); g.lineTo(q[1][0],q[1][1]); g.lineTo(q[2][0],q[2][1]); g.closePath(); g.clip();
+    g.setTransform(U[0],V[0],U[1],V[1],U[2],V[2]);
+    const sx=Math.max(0,Math.floor(Math.min(x0,x1,x2))-2), sy=Math.max(0,Math.floor(Math.min(y0,y1,y2))-2);
+    const ex=Math.min(sw,Math.ceil(Math.max(x0,x1,x2))+2), ey=Math.min(sh,Math.ceil(Math.max(y0,y1,y2))+2);
+    if(ex>sx && ey>sy) g.drawImage(src,sx,sy,ex-sx,ey-sy,sx,sy,ex-sx,ey-sy);
+    g.restore();
+  };
+  for(let j=0;j<N;j++) for(let i=0;i<N;i++){ tri(P[j][i],P[j][i+1],P[j+1][i]); tri(P[j][i+1],P[j+1][i+1],P[j+1][i]); }
+}
+function topSmall(){
+  if(!S.fullCanvas) return null;
+  if(!S._topSmall || S._topSmallSrc!==S.fullCanvas){ S._topSmall=toCanvas(S.fullCanvas,1400); S._topSmallSrc=S.fullCanvas; }
+  return S._topSmall;
+}
+
+/* ---------- schematic symbols over the photo ---------- */
+function symKind(p){
+  const t=String(p.type||'').toLowerCase();
+  if(/varistor|thermistor/.test(t)) return 'resvar';
+  if(/resistor/.test(t)) return 'res';
+  if(/electrolytic|tantalum/.test(t)) return 'ecap';
+  if(/capacitor/.test(t)) return 'cap';
+  if(/bridge/.test(t)) return 'box';
+  if(/diode|zener|led|rectifier/.test(t)) return 'diode';
+  if(/transistor|mosfet|triac|thyristor|scr|jfet|igbt/.test(t)) return 'trans';
+  if(/inductor|choke|coil|ferrite/.test(t)) return 'ind';
+  if(/fuse/.test(t)) return 'fuse';
+  if(/crystal|resonator/.test(t)) return 'xtal';
+  return 'box';
+}
+function shortVal(p){
+  let v=String(p.value||'').replace(/\(.*?\)/g,'').replace(/(\d)\s+(?=[pnuµmkMGΩVAFHW%])/g,'$1').replace(/\s+/g,' ').trim();
+  if(!v && p.markings && p.readable!==false) v=String(p.markings).trim();
+  return v.length>12 ? v.slice(0,11)+'…' : v;
+}
+/* Shape of a symbol in its own frame: leads along x from -L/2 to +L/2, centred on 0 */
+function symShape(k, L, T){
+  const f=n=>(+n).toFixed(1), h=L/2, cl=(v,a,b)=>Math.max(a,Math.min(b,v));
+  const ln=(x1,y1,x2,y2)=>`<line x1="${f(x1)}" y1="${f(y1)}" x2="${f(x2)}" y2="${f(y2)}"/>`;
+  switch(k){
+    case 'res': case 'resvar': case 'fuse': {
+      const bl=L*0.52, bt=cl(T*0.55, L*0.14, L*0.3);
+      let s=ln(-h,0,-bl/2,0)+ln(bl/2,0,h,0)+`<rect x="${f(-bl/2)}" y="${f(-bt/2)}" width="${f(bl)}" height="${f(bt)}"/>`;
+      if(k==='resvar') s+=ln(-bl*0.62,bt*0.95,bl*0.62,-bt*0.95);
+      if(k==='fuse') s+=ln(-bl/2,0,bl/2,0);
+      return {svg:s, half:bt/2};
+    }
+    case 'cap': case 'ecap': {
+      const g=L*0.08, ph=cl(T*0.75, L*0.3, L*0.6);
+      let s=ln(-h,0,-g,0)+ln(-g,-ph/2,-g,ph/2)+ln(g,0,h,0);
+      if(k==='ecap'){ const c=ph*0.22;
+        s+=`<path d="M${f(g+c)} ${f(-ph/2)} Q${f(g-c)} 0 ${f(g+c)} ${f(ph/2)}"/>`+ln(-g-ph*0.42,-ph*0.36,-g-ph*0.18,-ph*0.36)+ln(-g-ph*0.3,-ph*0.48,-g-ph*0.3,-ph*0.24); }
+      else s+=ln(g,-ph/2,g,ph/2);
+      return {svg:s, half:ph/2};
+    }
+    case 'diode': {
+      const tw=L*0.28, th=cl(T*0.7, L*0.24, L*0.4);
+      return {svg: ln(-h,0,-tw/2,0)+ln(tw/2,0,h,0)+`<path d="M${f(-tw/2)} ${f(-th/2)} L${f(tw/2)} 0 L${f(-tw/2)} ${f(th/2)} Z"/>`+ln(tw/2,-th/2,tw/2,th/2), half:th/2};
+    }
+    case 'ind': {
+      const bl=L*0.6, r=bl/8; let d=`M${f(-bl/2)} 0`; for(let i=0;i<4;i++) d+=` a${f(r)} ${f(r)} 0 0 1 ${f(2*r)} 0`;
+      return {svg: ln(-h,0,-bl/2,0)+ln(bl/2,0,h,0)+`<path d="${d}"/>`, half:r};
+    }
+    case 'xtal': {
+      const g=L*0.2, ph=cl(T*0.8, L*0.28, L*0.5), bw=L*0.14;
+      return {svg: ln(-h,0,-g,0)+ln(g,0,h,0)+ln(-g,-ph/2,-g,ph/2)+ln(g,-ph/2,g,ph/2)+`<rect x="${f(-bw/2)}" y="${f(-ph*0.6)}" width="${f(bw)}" height="${f(ph*1.2)}"/>`, half:ph*0.6};
+    }
+    case 'trans': {
+      const R=Math.max(L,T)*0.5, bx=-R*0.3;
+      return {svg:`<circle r="${f(R)}"/>`+ln(-R,0,bx,0)+ln(bx,-R*0.5,bx,R*0.5)+ln(bx,-R*0.2,R*0.42,-R*0.72)+ln(bx,R*0.2,R*0.42,R*0.72)
+        +`<path d="M${f(R*0.12)} ${f(R*0.62)} L${f(R*0.42)} ${f(R*0.72)} L${f(R*0.3)} ${f(R*0.42)}"/>`, half:R};
+    }
+  }
+  return null;
+}
+/* Where a part's symbol goes on the current view: two-lead parts lie along the long side of
+   their box; on the solder side the lead ends are mapped through the alignment. */
+function symGeom(p, asp){
+  const b=p.box, k=symKind(p), A=pt=>{ const m=mapPt(pt); return [m[0], m[1]*asp]; };
+  const c0=ctr(b), c=A(c0);
+  if(!inView(c[0], c[1]/asp)) return null;
+  if(k==='box') return {shape:`<polygon points="${ptsAttr(corners(b).map(A))}"/>`, lx:c[0], ly:c[1], pos:'mid'};
+  const horiz = b[2] >= b[3]*(S.topAsp||1);
+  const e1=horiz?[b[0],c0[1]]:[c0[0],b[1]], e2=horiz?[b[0]+b[2],c0[1]]:[c0[0],b[1]+b[3]];
+  const s1=horiz?[c0[0],b[1]]:[b[0],c0[1]], s2=horiz?[c0[0],b[1]+b[3]]:[b[0]+b[2],c0[1]];
+  const P1=A(e1), P2=A(e2), Q1=A(s1), Q2=A(s2);
+  const L=Math.hypot(P2[0]-P1[0],P2[1]-P1[1]), T=Math.hypot(Q2[0]-Q1[0],Q2[1]-Q1[1]);
+  if(!(L>0.5)) return null;
+  let ang=Math.atan2(P2[1]-P1[1],P2[0]-P1[0]);
+  if(ang>Math.PI/2) ang-=Math.PI; if(ang<-Math.PI/2) ang+=Math.PI;    // keep symbols the right way up
+  const sh=symShape(k, L, T); if(!sh) return null;
+  const isH=Math.abs(Math.cos(ang))>=0.7;
+  let nx=-Math.sin(ang), ny=Math.cos(ang);                           // label goes above, or to the right
+  if(isH ? ny>0 : nx<0){ nx=-nx; ny=-ny; }
+  return {shape:sh.svg, tf:`translate(${c[0].toFixed(1)} ${c[1].toFixed(1)}) rotate(${(ang*180/Math.PI).toFixed(1)})`,
+    lx:c[0]+nx*sh.half, ly:c[1]+ny*sh.half, pos:isH?'up':'rt'};
+}
+function renderSymbols(){
+  const svg=$('symbols'), asp=viewAsp(), r=S.scan;
+  svg.setAttribute('viewBox', `0 0 1000 ${(1000*asp).toFixed(1)}`);
+  let body='', sel='', lab='';
+  r.components.forEach(p=>{
+    if(S.filter && p.section_id!==S.filter) return;
+    if(!p.box) return;
+    const g=symGeom(p, asp); if(!g) return;
+    const shape=`<g data-part="${esc(p.id)}"${g.tf?` transform="${g.tf}"`:''}>${g.shape}</g>`;
+    if(S.selected===p.id) sel+=shape; else body+=shape;
+    const ax=g.lx/10, ay=g.ly/(10*asp), t2=shortVal(p);
+    if(ax<0||ax>100||ay<0||ay>100) return;
+    lab+=`<div class="symlabel ${g.pos} ${S.selected===p.id?'sel':''}" data-part="${esc(p.id)}" style="left:${ax.toFixed(2)}%;top:${ay.toFixed(2)}%">${esc(p.ref||('#'+p._n))}${t2?`<small>${esc(t2)}</small>`:''}</div>`;
+  });
+  svg.innerHTML=`<g class="symh">${body}${sel}</g><g class="sym">${body}</g><g class="sym selsym">${sel}</g>`;
+  return lab;
+}
+
+/* ---------- component side / solder side in the viewer ---------- */
+const GHOST_STEPS=[0, 0.45, 0.8];
+function updateSolderUI(){
+  const has=!!S.solder?.H;
+  $('tgSide').classList.toggle('hidden', !has); $('tgSide').classList.toggle('on', onSolder());
+  $('tgGhost').classList.toggle('hidden', !onSolder()); $('tgGhost').classList.toggle('on', S.ghost>0);
+  $('tgGhost').textContent = 'See-through' + (S.ghost ? ` ${Math.round(S.ghost*100)}%` : '');
+  $('tgSym').classList.toggle('on', S.showSym);
+  $('solderAdd').textContent = has ? '🔄 Replace solder photo' : '🔄 Add solder-side photo';
+  $('solderRealign').classList.toggle('hidden', !has);
+  $('solderHint').textContent = has ? 'Tap ⇆ Solder side to switch views. See-through shows the parts through the board.' :
+    'Photograph the underside too, to see every part marked on its pads — no schematic needed.';
+}
+function updateGhost(){
+  const cv=$('ghostCv'), on=onSolder() && S.ghost>0 && !!topSmall();
+  cv.classList.toggle('hidden', !on);
+  if(!on) return;
+  const key=JSON.stringify(S.solder.pts);
+  if(S._ghostKey!==key){
+    cv.width=1400; cv.height=Math.max(1, Math.round(1400*(S.solderAsp||1)));
+    warpInto(cv, topSmall(), S.solder.H); S._ghostKey=key;
+  }
+  cv.style.opacity=S.ghost;
+}
+function setSide(side){
+  S.side = side==='solder' && S.solder?.H ? 'solder' : 'top';
+  const src = S.side==='solder' ? S.solder.image : (S.topURL || $('boardImg').getAttribute('src'));
+  if(src && $('boardImg').getAttribute('src')!==src) $('boardImg').src=src;
+  updateSolderUI(); updateGhost(); renderOverlay();
+}
+
+/* ---------- alignment screen ---------- */
+const AL = {pairs:[], flip:'h'};
+const AL_COL=['#ff5d5d','#ffb224','#3ecf8e','#3fb6ff','#b47cff','#f472b6','#d4e157','#2dd4bf'];
+const alNeed = () => { const l=AL.pairs[AL.pairs.length-1]; return l && !l.b ? 'bot' : 'top'; };
+const alFlipPt = ([x,y]) => AL.flip==='h' ? [1000-x,y] : AL.flip==='v' ? [x,1000-y] : [x,y];   // display only; its own inverse
+
+function makeZoom(sc, board, btn){
+  const st={z:1, gestureAt:0};
+  st.set=(z,cx,cy)=>{
+    const rc=sc.getBoundingClientRect(); if(cx==null){ cx=rc.left+rc.width/2; cy=rc.top+rc.height/2; }
+    const ox=cx-rc.left, oy=cy-rc.top, bx=(sc.scrollLeft+ox)/st.z, by=(sc.scrollTop+oy)/st.z;
+    st.z=Math.max(1,Math.min(8,z)); board.style.width=(st.z*100)+'%';
+    sc.scrollLeft=bx*st.z-ox; sc.scrollTop=by*st.z-oy; btn.textContent=Math.round(st.z*100)+'%';
+  };
+  let pinch=null; const dist=(a,b)=>Math.hypot(a.clientX-b.clientX, a.clientY-b.clientY);
+  sc.addEventListener('touchstart',e=>{ if(e.touches.length===2){ const [a,b]=e.touches; pinch={d:dist(a,b), z:st.z}; st.gestureAt=Date.now(); e.preventDefault(); } },{passive:false});
+  sc.addEventListener('touchmove',e=>{ if(pinch && e.touches.length===2){ e.preventDefault(); const [a,b]=e.touches; st.set(pinch.z*dist(a,b)/pinch.d,(a.clientX+b.clientX)/2,(a.clientY+b.clientY)/2); st.gestureAt=Date.now(); } },{passive:false});
+  sc.addEventListener('touchend',e=>{ if(e.touches.length<2) pinch=null; });
+  sc.addEventListener('wheel',e=>{ if(e.ctrlKey){ e.preventDefault(); st.set(st.z*(e.deltaY<0?1.15:0.87), e.clientX, e.clientY); } },{passive:false});
+  btn.onclick=()=>st.set(st.z<1.5?2.5:st.z<4?5:1);
+  return st;
+}
+
+async function startAlign(src, isNew){
+  if(!S.fullCanvas || !S.topURL){ toast('The component-side photo is still loading — try again in a moment.'); return; }
+  let img; try{ img=await loadImage(src); }catch(e){ toast(e.message); return; }
+  AL.canvas=toCanvas(img,3200); AL.asp=AL.canvas.height/AL.canvas.width; AL.isNew=isNew; AL.src=src;
+  AL.pairs = isNew || !S.solder ? [] : JSON.parse(JSON.stringify(S.solder.pts));
+  AL.flip = isNew || !S.solder ? store.get('flip','h') : (S.solder.flip||'h');
+  AL.wasNew = !S.solder;
+  $('alTopImg').src=S.topURL; $('alBotImg').src=src; $('alChkImg').src=src;
+  closeSheet(); setAddMode(false);
+  show('alignView');
+  AL.zt.set(1); AL.zb.set(1);
+  renderAlign();
+}
+
+function alTap(which, e){
+  const z = which==='top' ? AL.zt : AL.zb;
+  if(z.gestureAt && Date.now()-z.gestureAt<400) return;
+  const rc=$(which==='top'?'alTop':'alBot').getBoundingClientRect();
+  const pt=[(e.clientX-rc.left)/rc.width*1000, (e.clientY-rc.top)/rc.height*1000].map(v=>Math.round(clamp1000(v)*10)/10);
+  const need=alNeed();
+  if(which!==need){ toast(need==='top' ? 'Tap the next point on the component side first.' : 'Now tap the same spot on the solder side.'); return; }
+  if(which==='top'){
+    if(AL.pairs.length>=8){ toast('8 points is plenty — undo one to move it.'); return; }
+    AL.pairs.push({a:alFlipPt(pt), b:null});
+  } else AL.pairs[AL.pairs.length-1].b=pt;
+  renderAlign();
+}
+
+function renderAlign(){
+  const need=alNeed(), n=AL.pairs.length, done=AL.pairs.filter(p=>p.b).length;
+  $('alTopP').classList.toggle('active', need==='top' && n<8);
+  $('alBotP').classList.toggle('active', need==='bot');
+  $('alTop').classList.toggle('flipH', AL.flip==='h'); $('alTop').classList.toggle('flipV', AL.flip==='v');
+  $('alFlip').textContent = {h:'Shown flipped ⇆', v:'Shown flipped ⇅', n:'Not flipped'}[AL.flip];
+  $('alFlipNote').textContent = AL.flip==='n' ? '' : '(mirrored to match)';
+  const mk=(pt,i)=>`<div class="amark" style="left:${pt[0]/10}%;top:${pt[1]/10}%;border-color:${AL_COL[i%8]}"><span style="background:${AL_COL[i%8]}">${i+1}</span></div>`;
+  $('alTopM').innerHTML=AL.pairs.map((p,i)=>mk(alFlipPt(p.a),i)).join('');
+  $('alBotM').innerHTML=AL.pairs.map((p,i)=>p.b?mk(p.b,i):'').join('');
+  $('alStep').innerHTML = need==='bot' ? `<b>Point ${n}:</b> now tap the <b>same spot</b> on the <b>solder side</b>.` :
+    done<4 ? `<b>Point ${n+1} of 4:</b> tap a spot on the <b>component side</b> that you can also see from underneath.` :
+    n<8 ? `<b>${done} points set.</b> Check the fit below. You can add up to ${8-n} more to fine-tune it.` : `<b>8 points set.</b> Check the fit below.`;
+  $('alUndo').disabled=!n; $('alClear').disabled=!n;
+  AL.H = done>=4 ? solveH(AL.pairs) : null;
+  const ok = hSane(AL.H);
+  $('alSave').disabled = !ok;
+  $('alCheck').classList.toggle('hidden', done<4);
+  if(done>=4) renderAlignCheck(ok);
+}
+
+function renderAlignCheck(ok){
+  const cv=$('alGhost'), svg=$('alChkSvg'), fit=$('alFit');
+  if(!ok){
+    warpInto(cv,null,null); svg.innerHTML='';
+    fit.innerHTML='<div class="errbox">These points don\'t fit together. Usually one point was tapped in a different place on each side, or the points are nearly in a straight line. Undo and try again, spreading them out towards the corners.</div>';
+    return;
+  }
+  const done=AL.pairs.filter(p=>p.b);
+  const err=done.reduce((s,p)=>{ const m=applyH(AL.H,p.a); return s+Math.hypot(m[0]-p.b[0], m[1]-p.b[1]); },0)/done.length/10;
+  let msg='';
+  if(!hMirrors(AL.H)) msg+='<div class="warnbox">The two sides don\'t look like mirror images, which they should be. Check each numbered point is the same spot on both sides.</div>';
+  if(done.length>4) msg+=`<div style="margin-top:6px">Your points agree to within about <b>${err.toFixed(1)}%</b> of the board size — ${err<1?'a good fit.':err<2.5?'reasonable; adding a point near any badly-fitting area helps.':'not great. One of the points is probably mismatched.'}</div>`;
+  else msg+='<div class="muted">With exactly 4 points the fit always matches them — add a 5th to get an accuracy check.</div>';
+  fit.innerHTML=msg;
+  cv.width=1200; cv.height=Math.max(1,Math.round(1200*AL.asp));
+  warpInto(cv, topSmall(), AL.H);
+  cv.style.opacity=$('alOpacity').value/100;
+  let h=`<polygon class="outline edge" points="${ptsAttr(quadH([0,0,1000,1000],AL.H))}"/>`;
+  (S.scan?.components||[]).forEach(p=>{ if(p.box) h+=`<polygon class="outline" points="${ptsAttr(quadH(p.box,AL.H))}"/>`; });
+  svg.innerHTML=h;
+}
+
+function saveAlign(){
+  const pts=AL.pairs.filter(p=>p.b), H=solveH(pts);
+  if(!hSane(H)) return;
+  const image = AL.isNew ? toCanvas(AL.canvas,2000).toDataURL('image/jpeg',.85) : S.solder.image;
+  S.solder={image, pts, flip:AL.flip, H, Hi:invH(H)};
+  S.solderCanvas=AL.canvas; S.solderAsp=AL.asp; S._ghostKey=null;
+  store.set('flip', AL.flip);
+  if(AL.wasNew){ S.showSym=true; store.set('sym','1'); if(!S.ghost) S.ghost=GHOST_STEPS[1]; }
+  show('resultView');
+  setSide('solder');
+  saveCurrent();
+  toast('Solder side lined up');
 }
 
 /* ---------- saved scans (IndexedDB, on this device) ---------- */
@@ -1795,7 +2272,8 @@ async function saveCurrent(){
   try{
     if(!S.currentId){ S.currentId='scan-'+Date.now(); S.created=Date.now(); }
     await dbPut({id:S.currentId, created:S.created, updated:Date.now(), title:S.title||S.scan?.device_guess||'Circuit board',
-      note:$('note').value.trim(), image:S.imageData, thumb:S.thumb, scan:S.raw, details:S.details, faults:S.faults});
+      note:$('note').value.trim(), image:S.imageData, thumb:S.thumb, scan:S.raw, details:S.details, faults:S.faults,
+      solder: S.solder ? {image:S.solder.image, pts:S.solder.pts, flip:S.solder.flip} : null});
     $('savedNote').textContent='✓ Saved on this device';
   }catch(e){ $('savedNote').textContent='Could not save this scan on this device.'; }
 }
@@ -1808,7 +2286,7 @@ async function renderSaved(){
   $('savedList').innerHTML=list.map(r=>`<div class="saved" data-open="${esc(r.id)}">
       <img src="${r.thumb||r.image}" alt="">
       <div style="flex:1;min-width:0"><div class="t">${esc(r.title)}</div>
-        <div class="small muted">${new Date(r.created).toLocaleString('en-GB',{day:'numeric',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit'})} · ${(r.scan?.components?.length ?? '')} parts</div>
+        <div class="small muted">${new Date(r.created).toLocaleString('en-GB',{day:'numeric',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit'})} · ${(r.scan?.components?.length ?? '')} parts${r.solder?' · both sides':''}</div>
         ${r.note?`<div class="small muted">${esc(r.note)}</div>`:''}</div>
       <button class="iconbtn" data-rename="${esc(r.id)}" title="Rename">✎</button>
       <button class="iconbtn" data-del="${esc(r.id)}" title="Delete">🗑</button></div>`).join('');
@@ -1821,6 +2299,15 @@ async function openSaved(id){
   S.details=r.details||{}; S.faults=r.faults||{}; S.ff=null; closeFF(); S.raw=r.scan; $('note').value=r.note||'';
   $('boardImg').src=r.image;
   const img=await loadImage(r.image); S.fullCanvas=toCanvas(img,3200);
+  resetSolder(); S.topURL=r.image; S.topAsp=S.fullCanvas.height/S.fullCanvas.width;
+  const H = r.solder?.image && r.solder.pts ? solveH(r.solder.pts) : null;
+  if(H){
+    try{
+      const si=await loadImage(r.solder.image);
+      S.solderCanvas=toCanvas(si,3200); S.solderAsp=S.solderCanvas.height/S.solderCanvas.width;
+      S.solder={...r.solder, H, Hi:invH(H)};
+    }catch(e){ resetSolder(); }
+  }
   S.scan=normalise(JSON.parse(JSON.stringify(r.scan)));
   renderResult();
   $('savedNote').textContent='✓ Saved on this device';
@@ -1901,7 +2388,15 @@ $('detailedChk').onchange=e=>store.set('detailed', e.target.checked?'1':'0');
 let tapTimer=null, lastTap=null;
 $('board').onclick=e=>{
   if(S.gestureAt && Date.now()-S.gestureAt<400) return;          // ignore the click that ends a pinch
-  if(S.addMode){ const rc=$('board').getBoundingClientRect(); addPartAt((e.clientX-rc.left)/rc.width*1000, (e.clientY-rc.top)/rc.height*1000); return; }
+  if(S.addMode){
+    const rc=$('board').getBoundingClientRect();
+    let pt=[(e.clientX-rc.left)/rc.width*1000, (e.clientY-rc.top)/rc.height*1000];
+    if(onSolder()){   // a tap on the solder side identifies the part above it on the component side
+      pt=applyH(S.solder.Hi, pt);
+      if(!(pt[0]>=0 && pt[0]<=1000 && pt[1]>=0 && pt[1]<=1000)){ setAddMode(false); $('placeNote').textContent='That spot is outside the component-side photo.'; return; }
+    }
+    addPartAt(pt[0], pt[1]); return;
+  }
   const p=e.target.closest('[data-part]'); if(p){ selectPart(p.dataset.part); return; }
   // double-tap to zoom; single tap on a section filters it
   const now=Date.now();
@@ -1923,6 +2418,25 @@ $('ffChips').onclick=e=>{ const b=e.target.closest('[data-ff]'); if(b) openFF(b.
 $('ffClose').onclick=closeFF; $('ffBg').onclick=closeFF;
 $('ffResume').onclick=()=>{ if(S.ff) openFF(S.ff.secId); };
 $('ffBody').addEventListener('click', ffBodyClick);
+
+/* solder side, symbols & alignment */
+S.showSym = store.get('sym','0')==='1';
+$('tgSym').onclick=()=>{ S.showSym=!S.showSym; store.set('sym',S.showSym?'1':'0'); updateSolderUI(); renderOverlay(); };
+$('tgSide').onclick=()=>setSide(onSolder()?'top':'solder');
+$('tgGhost').onclick=()=>{ const i=GHOST_STEPS.indexOf(S.ghost); S.ghost=GHOST_STEPS[(i+1)%GHOST_STEPS.length]; updateSolderUI(); updateGhost(); };
+$('solderAdd').onclick=()=>$('solderInput').click();
+$('solderInput').onchange=e=>{ const f=e.target.files[0]; e.target.value=''; if(f) startAlign(URL.createObjectURL(f), true); };
+$('solderRealign').onclick=()=>{ if(S.solder) startAlign(S.solder.image, false); };
+AL.zt=makeZoom($('alTopSc'), $('alTop'), $('alTopZ'));
+AL.zb=makeZoom($('alBotSc'), $('alBot'), $('alBotZ'));
+$('alTop').onclick=e=>alTap('top',e);
+$('alBot').onclick=e=>alTap('bot',e);
+$('alUndo').onclick=()=>{ const l=AL.pairs[AL.pairs.length-1]; if(!l) return; if(l.b) l.b=null; else AL.pairs.pop(); renderAlign(); };
+$('alClear').onclick=()=>{ if(AL.pairs.length && confirm('Clear all the points?')){ AL.pairs=[]; renderAlign(); } };
+$('alFlip').onclick=()=>{ AL.flip={h:'v',v:'n',n:'h'}[AL.flip]; renderAlign(); };
+$('alOpacity').oninput=()=>{ $('alGhost').style.opacity=$('alOpacity').value/100; };
+$('alCancel').onclick=()=>show('resultView');
+$('alSave').onclick=saveAlign;
 
 refreshHint();
 renderSaved();
