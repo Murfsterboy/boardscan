@@ -197,7 +197,7 @@
       </div>
       <label class="switchrow" for="detailedChk">
         <input type="checkbox" id="detailedChk">
-        <span><b>Detailed scan</b><br><span class="small muted">Finds the board, then scans it in 9 overlapping tiles at full resolution, listing every part separately with tighter positions. Best for the Symbols overlay. Slower, and about 10× the cost of a normal scan.</span></span>
+        <span><b>Detailed scan</b><br><span class="small muted">Scans the board in 9 overlapping close-up tiles instead of one picture, to find more small parts and place them more tightly. Best for busy boards. Slower, and about 4× the cost of a normal scan.</span></span>
       </label>
       <button class="btn block" id="demoBtn" style="margin-top:10px">▶ Try the demo board</button>
       <input type="file" id="cameraInput" accept="image/*" capture="environment" class="hidden">
@@ -349,7 +349,7 @@
   <details class="card small hidden" id="rawCard"><summary class="muted">Raw scan result (for troubleshooting)</summary>
     <button class="btn" style="margin:8px 0" id="copyRaw">Copy</button>
     <pre id="rawData" style="white-space:pre-wrap;word-break:break-word;max-height:300px;overflow:auto;font-size:11px"></pre></details>
-  <footer>BoardScan prototype · AI identification can be wrong — always confirm markings and measurements before replacing parts.<br><span id="appVersion">Version 2026-12-13 · 9-tile detailed scan</span></footer>
+  <footer>BoardScan prototype · AI identification can be wrong — always confirm markings and measurements before replacing parts.<br><span id="appVersion">Version 2026-12-13b · board-finding scan</span></footer>
 </main>
 
 <div id="toast"></div>
@@ -704,25 +704,32 @@ async function locateBoard(){
 
 const TILE_SYSTEM_EXTRA = `
 
-FOR THIS RESPONSE (overlay tile): this overrides task 2. List EVERY individual component visible in this tile, including every tiny surface-mount resistor, capacitor, diode and transistor. NEVER group parts: R17 and R18 are two separate entries, each with its own box. Up to 90 entries. Where a reference designator is printed on the silkscreen next to a part (R14, C12, U3, Q2, D4, L1…), put it in ref. Each box must be tight around the component's body only — not its silkscreen label, not its solder pads area beyond the body, not empty board. Read box edges off the rulers. Keep role to at most 8 words.`;
+FOR THIS RESPONSE (overlay scan): this overrides task 2. List EVERY individual component visible in this image, including every tiny surface-mount resistor, capacitor, diode and transistor. NEVER group parts: R17 and R18 are two separate entries, each with its own box. Up to 120 entries. Where a reference designator is printed on the silkscreen next to a part (R14, C12, U3, Q2, D4, L1…), put it in ref. Each box must be tight around the component's body only — not its silkscreen label, not its solder pads area beyond the body, not empty board. Read box edges off the rulers. Keep role to at most 8 words.`;
 
-async function scanTiles(note, onParts, token){
-  setStatus('Detailed scan: finding the board in the photo');
+/* Both scan types: find the board, then look only at the board — as one ruled image (normal scan)
+   or as a 3×3 grid of ruled tiles (detailed scan). */
+async function scanTiles(note, onParts, token, detailed=true){
+  setStatus(`${detailed?'Detailed scan':'Scan'}: finding the board in the photo`);
   const R = await locateBoard() || [0,0,1000,1000];
   if(token!==S.scanToken) return {};
   S.boardRegion=R;
+  const N = detailed ? TILE_N : 1, ov = detailed ? TILE_OVERLAP : 0;
   const spanX=R[2]-R[0], spanY=R[3]-R[1];
-  const tw=spanX/(TILE_N-(TILE_N-1)*TILE_OVERLAP), th=spanY/(TILE_N-(TILE_N-1)*TILE_OVERLAP);
+  const tw=spanX/(N-(N-1)*ov), th=spanY/(N-(N-1)*ov);
   const jobs=[];
-  for(let r=0;r<TILE_N;r++) for(let c=0;c<TILE_N;c++){
-    const x0=R[0]+c*tw*(1-TILE_OVERLAP), y0=R[1]+r*th*(1-TILE_OVERLAP);
-    jobs.push({reg:[x0, y0, Math.min(1000,x0+tw), Math.min(1000,y0+th)], name:`${TILE_ROW[r]}-${TILE_COL[c]}`});
+  for(let r=0;r<N;r++) for(let c=0;c<N;c++){
+    const x0=R[0]+c*tw*(1-ov), y0=R[1]+r*th*(1-ov);
+    jobs.push({reg:[x0, y0, Math.min(1000,x0+tw), Math.min(1000,y0+th)], name:`${TILE_ROW[detailed?r:1]}-${TILE_COL[detailed?c:1]}`});
   }
   let done=0;
-  setStatus(`Finding parts: 0 of ${jobs.length} tiles done`);
+  const unit = detailed ? 'tiles' : 'board';
+  setStatus(detailed ? `Finding parts: 0 of ${jobs.length} tiles done` : 'Finding parts on the board');
   const results = await Promise.allSettled(jobs.map(async j=>{
+    const intro = detailed
+      ? `This is the ${j.name} tile of a circuit board photo that has been cut into a ${TILE_N}×${TILE_N} grid of overlapping tiles.`
+      : `This is the whole circuit board, cropped from a photo.`;
     const content=[ jpegPart(withRulers(regionCanvas(j.reg))),
-      {type:'text', text:`This is the ${j.name} tile of a circuit board photo that has been cut into a ${TILE_N}×${TILE_N} grid of overlapping tiles. The white margin with rulers is not part of the photo: the rulers give coordinates 0–1000 across and down THIS tile. ${note?`The board is from: ${note}. `:''}List every individual component in this tile. Include a part cut off at the edge only if at least half of it is visible.`} ];
+      {type:'text', text:`${intro} The white margin with rulers is not part of the photo: the rulers give coordinates 0–1000 across and down THIS image. ${note?`The board is from: ${note}. `:''}List every individual component. Include a part cut off at the edge only if at least half of it is visible.`} ];
     try{
       const res = await getParts(content, TILE_SYSTEM_EXTRA, 14000);
       const [x0,y0,x1,y1]=j.reg, sx=(x1-x0)/1000, sy=(y1-y0)/1000;
@@ -731,16 +738,17 @@ async function scanTiles(note, onParts, token){
         p.box = b ? clampBox([ x0+b[0]*sx, y0+b[1]*sy, b[2]*sx, b[3]*sy ]) : null;   // clamp only once, in whole-photo units
         return p;
       });
-      if(token===S.scanToken) onParts(parts);
-      return parts.length;
+      const onBoard = parts.filter(p=>{ if(!p.box) return true; const [cx,cy]=ctr(p.box); return cx>=R[0]-5 && cx<=R[2]+5 && cy>=R[1]-5 && cy<=R[3]+5; });
+      if(token===S.scanToken) onParts(onBoard);
+      return onBoard.length;
     } finally {
-      done++; if(token===S.scanToken){ S.partsStatus=`Finding parts: ${done} of ${jobs.length} tiles done`; setStatus(S.partsStatus); }
+      done++; if(token===S.scanToken && detailed){ S.partsStatus=`Finding parts: ${done} of ${jobs.length} tiles done`; setStatus(S.partsStatus); }
     }
   }));
   const ok=results.filter(r=>r.status==='fulfilled');
   if(!ok.length) throw results[0].reason;
   const failed=results.length-ok.length;
-  return {_tileNote: failed?`${failed} of ${jobs.length} tiles failed, so some parts may be missing.`:''};
+  return {_tileNote: failed?`${failed} of ${jobs.length} ${unit} scans failed, so some parts may be missing.`:''};
 }
 
 const typeKey = t => String(t||'').toLowerCase().replace(/capacitor_?(electrolytic|ceramic|film)?/,'capacitor').replace(/_/g,' ').trim();
@@ -1000,8 +1008,7 @@ async function runScan(img, url){
       try{ renderResult(); }catch(e){ console.error(e); toast('Display problem: '+e.message, 6000); }
       return ov;
     });
-    const partsP = detailed ? scanTiles(note, onParts, token)
-                            : getParts(content).then(r=>{ if(token===S.scanToken) onParts(asArray(r?.components).map(parseMaybe).filter(x=>x&&typeof x==='object')); return {}; });
+    const partsP = scanTiles(note, onParts, token, detailed);
 
     const [ov, pr] = await Promise.allSettled([ovP, partsP]);
     if(token!==S.scanToken) return;
