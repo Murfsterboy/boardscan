@@ -171,6 +171,10 @@
   .outline.edge{stroke:var(--accent);stroke-width:2px;stroke-dasharray:6 4}
   input[type=range]{width:100%;accent-color:var(--accent)}
   .toggle:disabled{opacity:.4}
+  .schemlink{display:block;padding:9px 10px;margin:6px 0;border:1px solid var(--line);border-radius:10px;color:inherit;text-decoration:none}
+  .schemlink .t{font-weight:600;color:var(--accent);margin-bottom:2px;word-break:break-word}
+  .pin.unk{background:#1f2630;color:#ffd60a;border:1.5px dashed #ffd60a;min-width:18px;height:18px;line-height:15px;font-size:11px}
+  .unk-rect{fill:rgba(255,214,10,.08);stroke:#ffd60a;stroke-width:1.2;stroke-dasharray:3 2;vector-effect:non-scaling-stroke;pointer-events:none}
   .moving .symlabel,.moving .pin{touch-action:none;cursor:grab;outline:1px dashed rgba(255,214,10,.8);outline-offset:1px}
   .moving .symlabel.dragging,.moving .pin.dragging{cursor:grabbing;color:#ffd60a;z-index:9}
   .dimpart{opacity:.25}
@@ -267,6 +271,7 @@
         <button class="toggle" id="tgMove">✥ Fix positions</button>
         <button class="toggle hidden" id="tgUndoMove">↶ Undo move</button>
         <button class="toggle" id="tgSnap" title="Pull each part onto the real part in the photo">🧲 Snap to parts</button>
+        <button class="toggle hidden" id="tgIdentify" title="Ask the AI what each unlabelled part is">❓ Identify unlabelled</button>
         <button class="toggle hidden" id="tgSide">⇆ Solder side</button>
         <button class="toggle hidden" id="tgGhost">See-through</button>
         <span style="flex:1"></span>
@@ -305,6 +310,13 @@
       <p class="small muted" style="margin-top:0">Tap a section to show only its parts.</p>
       <div class="legend" id="legend"></div>
       <ul class="sec-desc" id="secDesc"></ul>
+    </div>
+
+    <div class="card hidden" id="schemCard">
+      <h3 style="margin-top:0">Schematic</h3>
+      <p class="small muted" style="margin-top:0">Searches the web for this board's schematic or service manual, and the datasheet circuit of its main chip, using the board numbers and chip markings in your photo.</p>
+      <button class="btn block" id="schemBtn">🔎 Find schematic online</button>
+      <div id="schemOut"></div>
     </div>
 
     <div class="card" id="safetyCard">
@@ -356,7 +368,7 @@
   <details class="card small hidden" id="rawCard"><summary class="muted">Raw scan result (for troubleshooting)</summary>
     <button class="btn" style="margin:8px 0" id="copyRaw">Copy</button>
     <pre id="rawData" style="white-space:pre-wrap;word-break:break-word;max-height:300px;overflow:auto;font-size:11px"></pre></details>
-  <footer>BoardScan prototype · AI identification can be wrong — always confirm markings and measurements before replacing parts.<br><span id="appVersion">Version 2026-12-14 · snap to parts</span></footer>
+  <footer>BoardScan prototype · AI identification can be wrong — always confirm markings and measurements before replacing parts.<br><span id="appVersion">Version 2026-12-14b · unlabelled parts + schematic search</span></footer>
 </main>
 
 <div id="toast"></div>
@@ -479,19 +491,24 @@ function cropCanvas(box, maxEdge=800, src=S.fullCanvas){
 }
 
 /* ---------- API ---------- */
-async function callClaude({system, content, tool, maxTokens}){
+async function callClaude({system, content, tool, maxTokens, serverTools=null}){
   const {proxy,key,model} = cfg();
   if(!proxy) throw new Error('No proxy URL set. Open ⚙︎ Settings and add your Cloudflare Worker URL.');
   const headers = {'content-type':'application/json'};
   if(key) headers['x-app-key'] = key;
-  const body = JSON.stringify({
+  const messages=[{role:'user', content}];
+  let container=null, pauses=0;
+  const mkBody=()=>JSON.stringify({
       model, max_tokens: maxTokens,
-      system: system + `\n\nIMPORTANT: Respond ONLY by calling the ${tool.name} tool exactly once with your complete results. Do not reply in plain text.`,
-      messages:[{role:'user', content}],
-      tools:[tool], tool_choice:{type:'auto'}
+      system: system + `\n\nIMPORTANT: ${serverTools?'When you have finished searching, respond':'Respond'} ONLY by calling the ${tool.name} tool exactly once with your complete results. Do not reply in plain text.`,
+      messages,
+      tools: serverTools ? [...serverTools, tool] : [tool], tool_choice:{type:'auto'},
+      ...(container ? {container} : {})
     });
+  let body=mkBody();
   const RETRY_STATUS=[408,429,500,502,503,504,529], WAITS=[2500,6000];
   let r, raw='', data={}, dbg;
+  for(;;){
   for(let attempt=0;;attempt++){
     let netErr=null;
     try{ r = await fetch(proxy, {method:'POST', headers, body}); }catch(e){ netErr=e; }
@@ -510,6 +527,11 @@ async function callClaude({system, content, tool, maxTokens}){
   if(!r.ok){
     const m = data?.error?.message || data?.error || r.statusText;
     throw mkErr(`The analysis service returned an error (${r.status}): ${m}`, dbg);
+  }
+  if(data.container?.id) container=data.container.id;
+  // web search runs a loop on Anthropic's side; when it pauses, send the turn back unchanged to resume
+  if(data.stop_reason==='pause_turn' && pauses<4){ pauses++; messages.push({role:'assistant', content:data.content}); body=mkBody(); continue; }
+  break;
   }
   if(data.stop_reason==='max_tokens'){ const e=mkErr('The answer was too long and got cut short.', dbg); e.truncated=true; throw e; }
   const block = (data.content||[]).find(b=>b.type==='tool_use');
@@ -1054,6 +1076,15 @@ async function runScan(img, url){
     updateScan();
     const snapped = S.acc.length ? snapParts(true) : 0;
     saveCurrent();
+    // make sure every part is captured: identify the bodies the AI did not list (up to 48)
+    const unk = S.acc.length ? computeUnknowns().slice(0,48) : [];
+    if(unk.length){
+      S.partsLoading=true; S.partsStatus=`Checking ${unk.length} more parts the photo shows`; renderPlaceNote();
+      const more = await identifyUnknowns(unk, true);
+      S.partsLoading=false; renderPlaceNote();
+      if(more) toast(`${more} more part${more>1?'s':''} found in the photo`);
+      await new Promise(r=>setTimeout(r,1800));
+    }
     if(navigator.vibrate) try{ navigator.vibrate(30); }catch(e){}
     toast(S.acc.length ? `Scan complete — ${S.acc.length} parts found${snapped?`, ${snapped} snapped onto the board`:''}` : 'Scan complete');
   }catch(e){ if(token===S.scanToken) showError(e.message, e.debug); }
@@ -1219,7 +1250,7 @@ function renderResult(){
   $('safetyCard').classList.toggle('hidden', !r.safety_notes.length);
   $('safetyList').innerHTML = r.safety_notes.map(n=>`<li>${esc(n)}</li>`).join('');
   renderLegend(); setSide(S.side); renderList();
-  renderPlaceNote();
+  renderPlaceNote(); S.schemError=null; renderSchematic();
   try{ $('rawData').textContent=JSON.stringify(S.raw ?? r, null, 2); }catch(e){}
   setAddMode(false); setMoveMode(false);
   show('resultView');
@@ -1277,7 +1308,7 @@ function renderOverlay(){
     h+=`<polygon class="part-rect sel" data-part="${esc(p.id)}" points="${ptsAttr(quad(p.box))}" stroke="${partColour(p)}"/>`;
   });
   svg.innerHTML=h;
-  let l='';
+  let l='', h2='';
   if(S.showSec && (!(S.showParts||S.showSym) || S.filter)) r.sections.forEach(s=>{
     if(S.filter&&S.filter!==s.id) return;
     if(!s.box) return;
@@ -1294,6 +1325,12 @@ function renderOverlay(){
       l+=`<div class="pin ${S.selected===p.id?'sel':''}" data-part="${esc(p.id)}" style="left:${cx/10}%;top:${cy/10}%;background:${partColour(p)}">${p._n}</div>`;
     });
   }
+  if((S.showParts||S.showSym) && !S.filter) computeUnknowns().forEach((u,i)=>{
+    const q=quad(u.box); h2+=`<polygon class="unk-rect" data-unk="${i}" points="${ptsAttr(q)}"/>`;
+    const [cx,cy]=mapPt(u.c); if(!inView(cx,cy)) return;
+    l+=`<div class="pin unk" data-unk="${i}" style="left:${cx/10}%;top:${cy/10}%">?</div>`;
+  });
+  if(h2) svg.insertAdjacentHTML('beforeend', h2);
   labels.innerHTML=l;
   if(S.showSym) scheduleLabels();
 }
@@ -2592,11 +2629,15 @@ function matchBlobs(parts, det){
     blobs.forEach((b,j)=>{
       const bc=C(b.box), dist=Math.hypot(bc[0]-pc[0], bc[1]-pc[1]);
       if(p.moved){ if(b.box[0]<=p.box[0]+p.box[2]/2 && b.box[0]+b.box[2]>=p.box[0]+p.box[2]/2 && b.box[1]<=p.box[1]+p.box[3]/2 && b.box[1]+b.box[3]>=p.box[1]+p.box[3]/2) taken.add(j); return; }
-      const D=Math.max(pd*1.1, bl*0.05);
+      // stricter: a capped jump, a similar size, and a similar shape (long and thin vs square)
+      const D=Math.min(Math.max(pd*1.0, bl*0.045), bl*0.1);
       if(dist>D) return;
       const ratio=A(b.box)/Math.max(1e-6,pa);
-      if(ratio<0.06 || ratio>4) return;
-      pairs.push({id:p.id, j, pc, d:[bc[0]-pc[0], (bc[1]-pc[1])/asp], s: dist/D + 0.35*Math.abs(Math.log(ratio)) + (b.fill<0.35?0.3:0)});
+      if(ratio<0.1 || ratio>3) return;
+      const el=x=>{ const w=x[2], h=x[3]*asp; return Math.max(w,h)/Math.max(1e-6,Math.min(w,h)); };
+      const er=el(b.box)/el(p.box);
+      if((el(b.box)>1.6 || el(p.box)>1.6) && (er>2.2 || er<1/2.2)) return;
+      pairs.push({id:p.id, j, pc, d:[bc[0]-pc[0], (bc[1]-pc[1])/asp], s: dist/D + 0.35*Math.abs(Math.log(ratio)) + 0.4*Math.abs(Math.log(er)) + (b.fill<0.35?0.3:0)});
     });
   });
   pairs.sort((a,b)=>a.s-b.s);
@@ -2621,7 +2662,7 @@ function setBoxes(list){
 function snapParts(quiet=false){
   if(!S.scan || !S.fullCanvas) return 0;
   let det;
-  try{ det=detectBlobs(); }catch(e){ det=null; }
+  det=getDet();
   if(!det || det.error){
     if(!quiet) toast(det?.error==='board-colour' ? 'Snap works on coloured boards (green, blue, red) — this board colour was not recognised.' : 'Could not find the board edges in this photo, so nothing was snapped.');
     return 0;
@@ -2640,6 +2681,158 @@ function snapParts(quiet=false){
   }
   if(!quiet) toast(plan.length ? `Snapped ${plan.length} part${plan.length>1?'s':''} onto the board — “↶ Undo move” in Fix positions puts them back` : 'Every part is already on its spot');
   return plan.length;
+}
+
+/* ---------- unlabelled parts: bodies the part-finder saw that no AI part claims ----------
+   Shown as "?" boxes. Tapping one (or "Identify all") sends a close-up of each to the AI; the
+   new part keeps the box measured from the photo, so it lands exactly on the part. */
+function getDet(){
+  if(!S.fullCanvas) return null;
+  if(S.det && S.det.canvas===S.fullCanvas) return S.det.v;
+  let v=null; try{ v=detectBlobs(); }catch(e){}
+  S.det={canvas:S.fullCanvas, v}; return v;
+}
+function computeUnknowns(){
+  S.unknowns=[];
+  const det=getDet(); if(!S.scan || !det || det.error || S.demo) return S.unknowns;
+  const asp=det.asp, parts=S.scan.components.filter(p=>p.box);
+  // a fixed size floor relative to the board, so the list doesn't change as parts are added
+  const bl=Math.max(det.board[2]-det.board[0], (det.board[3]-det.board[1])*asp);
+  const minA=(bl*0.016)**2;
+  const bArea=(det.board[2]-det.board[0])*(det.board[3]-det.board[1])*asp;
+  const ignored=new Set(asArray(S.raw?.ignored_blobs).map(k=>k.join(',')));
+  det.blobs.forEach(b=>{
+    const x=b.box, a=x[2]*x[3]*asp, el=Math.max(x[2],x[3]*asp)/Math.max(1e-6,Math.min(x[2],x[3]*asp));
+    if(b.fill<0.4 || el>6 || a<minA || a>bArea*0.08) return;
+    const cx=x[0]+x[2]/2, cy=x[1]+x[3]/2;
+    if(ignored.has([Math.round(cx),Math.round(cy)].join(','))) return;
+    const claimed=parts.some(p=>{
+      const q=p.box;
+      if(cx>=q[0] && cx<=q[0]+q[2] && cy>=q[1] && cy<=q[1]+q[3]) return true;
+      const pcx=q[0]+q[2]/2, pcy=q[1]+q[3]/2;
+      if(pcx>=x[0] && pcx<=x[0]+x[2] && pcy>=x[1] && pcy<=x[1]+x[3]) return true;
+      const ox=Math.max(0,Math.min(x[0]+x[2],q[0]+q[2])-Math.max(x[0],q[0])), oy=Math.max(0,Math.min(x[1]+x[3],q[1]+q[3])-Math.max(x[1],q[1]));
+      return ox*oy > x[2]*x[3]*0.3;
+    });
+    if(!claimed) S.unknowns.push({box:x.map(v=>Math.round(v*10)/10), c:[cx,cy]});
+  });
+  const n=S.unknowns.length;
+  $('tgIdentify').classList.toggle('hidden', !n || S.demo);
+  $('tgIdentify').textContent = S.identifying ? `⏳ Identifying…` : `❓ Identify ${n} unlabelled`;
+  return S.unknowns;
+}
+
+const BATCH_TOOL = {name:'identify_components', description:'Identify the component marked by the magenta ring in each numbered close-up.',
+  input_schema:{type:'object', required:['parts'], properties:{ parts:{type:'array', items:{type:'object', required:['index','found'], properties:{
+    index:{type:'integer', description:'The close-up number, from 1.'},
+    found:{type:'boolean', description:'False if the ring is on a hole, via, test pad, solder blob, glue, printed text or bare board rather than a component.'},
+    component:ADD_ITEM }}}}}};
+
+async function identifyUnknowns(list, quiet=false){
+  if(S.demo || !cfg().proxy){ toast('Identifying parts needs your proxy set in ⚙︎ Settings.'); return 0; }
+  if(S.identifying || !list.length) return 0;
+  S.identifying=true; computeUnknowns();
+  const scanId=S.currentId; let added=0, notParts=0;
+  const BATCH=8, batches=[];
+  for(let i=0;i<list.length;i+=BATCH) batches.push(list.slice(i,i+BATCH));
+  let done=0;
+  const runOne=async items=>{
+    const content=[];
+    items.forEach((u,k)=>{
+      const t=tapCrop(u.c[0],u.c[1]);
+      content.push({type:'text', text:`Close-up ${k+1}:`});
+      content.push({type:'image', source:{type:'base64', media_type:'image/jpeg', data:b64(t.canvas,.85)}});
+    });
+    content.push({type:'text', text:`These ${items.length} close-ups are from a ${S.title||'circuit board'}. In each, identify ONLY the component inside the magenta ring. Use the printed reference beside it (R14, C12…) as ref when you can read it. Report every close-up by its number.`});
+    const res=await callClaude({system:SCAN_SYSTEM+'\n\nFOR THIS RESPONSE: each numbered close-up has a magenta ring. Identify the single component inside the ring, or report found=false if the ring is on something that is not a component.', content, tool:BATCH_TOOL, maxTokens:8000});
+    if(S.currentId!==scanId) return;
+    asArray(res?.parts).map(parseMaybe).forEach(r=>{
+      const u=items[(r?.index|0)-1]; if(!u) return;
+      if(!r.found || !r.component){ notParts++; (S.raw.ignored_blobs=asArray(S.raw.ignored_blobs)).push([Math.round(u.c[0]),Math.round(u.c[1])]); return; }
+      const p=parseMaybe(r.component);
+      const ids=new Set(asArray(S.raw.components).map(c=>c.id));
+      let n=asArray(S.raw.components).length+1; while(ids.has('p'+n)) n++;
+      const pad=1.5;
+      p.id='p'+n; p.added=true; p.found_by='photo';
+      p.box=[u.box[0]-pad, u.box[1]-pad, u.box[2]+pad*2, u.box[3]+pad*2].map(v=>Math.round(v));
+      S.raw.components=[...asArray(S.raw.components), p]; added++;
+    });
+    done+=items.length;
+    $('tgIdentify').textContent=`⏳ Identifying… ${done}/${list.length}`;
+  };
+  try{
+    const q=batches.slice();
+    await Promise.all([0,1].map(async()=>{ while(q.length){ const b=q.shift(); try{ await runOne(b); }catch(e){ if(!quiet) toast('Some parts could not be identified: '+e.message); } } }));
+  }finally{ S.identifying=false; }
+  if(S.currentId!==scanId) return added;
+  updateScan(); saveCurrent();
+  if(!quiet) toast(added ? `Added ${added} part${added>1?'s':''}${notParts?` (${notParts} turned out not to be parts)`:''}` : 'No new parts found there');
+  return added;
+}
+
+/* ---------- find a schematic online ----------
+   One AI call with Claude's web search tool. It reads the board numbers and chip markings from the
+   photo and the parts list, searches, and returns links only from its search results. For small
+   power boards the controller chip's datasheet "typical application" circuit is often nearly the
+   whole schematic, so it looks for that too. Needs web search turned on for the Claude Console
+   organisation, and a proxy that forwards the request unchanged. */
+const SCHEM_TOOL = {name:'report_schematic_search', description:'Report what the web search found for this board.',
+  input_schema:{type:'object', required:['summary','results'], properties:{
+    summary:{type:'string', description:'Two or three plain sentences: whether an exact schematic was found, and what the best option is.'},
+    board_markings:{type:'array', items:{type:'string'}, description:'Board numbers, model numbers and chip markings read from the photo and used for searching.'},
+    results:{type:'array', items:{type:'object', required:['title','url','kind','match','why'], properties:{
+      title:{type:'string'},
+      url:{type:'string', description:'Exactly as it appeared in the search results. Never invent or guess a URL.'},
+      kind:{type:'string', enum:['schematic','service_manual','datasheet_circuit','teardown','forum','similar_design','other']},
+      match:{type:'string', enum:['exact','likely','similar'], description:'exact only when the page shows this same board or model number.'},
+      why:{type:'string', description:'One sentence: what is on the page and how it relates to this board.'} }}},
+    search_tips:{type:'string', description:'If nothing exact was found: what the user could search for or read off the board to find it.'} }}};
+const SCHEM_KIND = {schematic:'Schematic', service_manual:'Service manual', datasheet_circuit:'Chip datasheet circuit', teardown:'Teardown', forum:'Forum thread', similar_design:'Similar design', other:'Other'};
+const SCHEM_MATCH = {exact:['Same board','var(--ok)'], likely:['Probably this board','var(--accent)'], similar:['Similar circuit','var(--muted)']};
+
+function renderSchematic(){
+  const card=$('schemCard'); if(!card) return;
+  card.classList.toggle('hidden', !!S.demo || !S.scan);
+  const r=S.raw?.schematic_search, out=$('schemOut');
+  $('schemBtn').disabled=!!S.schemBusy;
+  $('schemBtn').textContent = S.schemBusy ? '⏳ Searching the web…' : (r ? '🔎 Search again' : '🔎 Find schematic online');
+  if(S.schemError){ out.innerHTML=`<div class="warnbox small" style="margin-top:8px">${esc(S.schemError)}</div>`; return; }
+  if(!r){ out.innerHTML=''; return; }
+  const safe=u=>/^https?:\/\//i.test(u||'') ? u : null;
+  const items=asArray(r.results).map(parseMaybe).filter(x=>x && safe(x.url));
+  out.innerHTML=`<p class="small" style="margin:10px 0 6px">${esc(r.summary||'')}</p>
+    ${asArray(r.board_markings).length?`<p class="small muted" style="margin:0 0 8px">Searched for: ${asArray(r.board_markings).map(esc).join(' · ')}</p>`:''}
+    ${items.map(x=>{ const m=SCHEM_MATCH[x.match]||SCHEM_MATCH.similar; return `<a class="schemlink" href="${esc(safe(x.url))}" target="_blank" rel="noopener noreferrer">
+      <div class="t">${esc(x.title||x.url)}</div>
+      <div class="small"><span style="color:${m[1]};font-weight:600">${m[0]}</span> · ${esc(SCHEM_KIND[x.kind]||'Link')} · <span class="muted">${esc((x.url.match(/^https?:\/\/([^/]+)/i)||[])[1]||'')}</span></div>
+      <div class="small muted">${esc(x.why||'')}</div></a>`; }).join('')}
+    ${r.search_tips?`<p class="small muted" style="margin-top:8px">${esc(r.search_tips)}</p>`:''}
+    <p class="small muted" style="margin-top:8px">Links come from a web search, so check the board number on the schematic matches yours before relying on it.</p>`;
+}
+
+async function findSchematic(){
+  if(S.demo || !cfg().proxy){ toast('Searching for a schematic needs your proxy set in ⚙︎ Settings.'); return; }
+  if(S.schemBusy || !S.scan) return;
+  S.schemBusy=true; S.schemError=null; renderSchematic();
+  const scanId=S.currentId;
+  const parts=S.scan.components.map(c=>[c.ref, c.name, c.markings, c.value].filter(Boolean).join(' ')).filter(Boolean).slice(0,120);
+  try{
+    const res=await callClaude({
+      system:`You help repair volunteers find the schematic for a circuit board. Use the web_search tool. Read every board number, model number and chip marking you can from the photo and the parts list, and search for them (exact board numbers in quotes work well). Look for: the schematic or service manual for this exact board or device; and the datasheet of the main controller or driver chip, whose "typical application" circuit is often nearly the whole schematic of a small power board. List at most 8 results, best first. Only use URLs that appeared in your search results — never invent or guess one. Be honest: mark a result "exact" only when the page shows this same board or model number. If nothing exact turns up, say so plainly.`,
+      content:[
+        {type:'image', source:{type:'base64', media_type:'image/jpeg', data:b64(toCanvas(S.fullCanvas,1400),.85)}},
+        {type:'text', text:`Board: ${S.title||S.scan.device_guess||'circuit board'}\n${S.scan.board_summary||''}\n${$('note').value.trim()?`User's note: ${$('note').value.trim()}\n`:''}Parts identified so far:\n${parts.join('\n')}`}],
+      tool:SCHEM_TOOL, maxTokens:8000,
+      serverTools:[{type:'web_search_20260318', name:'web_search', max_uses:6}]});
+    if(S.currentId!==scanId) return;
+    S.raw.schematic_search={...res, searched:Date.now()};
+    saveCurrent();
+  }catch(e){
+    const m=String(e.message||e);
+    S.schemError = /web_search|web search|server tool|not enabled|not allowed|tools\.\d|Unexpected|unknown/i.test(m)
+      ? `Web search isn't available through your setup yet (${m}). Turn on web search for your organisation in the Claude Console settings, and check your Cloudflare proxy passes the request through unchanged.`
+      : `The search didn't work this time: ${m}`;
+  }finally{ S.schemBusy=false; renderSchematic(); }
 }
 
 /* ---------- fix positions: drag a label or marker onto the right part ----------
@@ -2840,6 +3033,8 @@ $('tgUndoMove').onclick=()=>{ const u=(S.moveUndo||[]).pop(); if(!u) return;
   if(u.batch){ setBoxes(u.batch); renderOverlay(); saveCurrent(); $('tgUndoMove').classList.toggle('hidden', !S.moveMode || !S.moveUndo.length); }
   else movePart(u.id, u.box, false); };
 $('tgSnap').onclick=()=>snapParts(false);
+$('schemBtn').onclick=findSchematic;
+$('tgIdentify').onclick=()=>{ if(!S.identifying) identifyUnknowns(computeUnknowns().slice()); };
 $('detailedChk').checked = store.get('detailed','0')==='1';
 $('detailedChk').onchange=e=>store.set('detailed', e.target.checked?'1':'0');
 let tapTimer=null, lastTap=null;
@@ -2854,6 +3049,7 @@ $('board').onclick=e=>{
     }
     addPartAt(pt[0], pt[1]); return;
   }
+  const uk=e.target.closest('[data-unk]'); if(uk && !S.moveMode){ const u=(S.unknowns||[])[+uk.dataset.unk]; if(u){ if(!S.identifying) toast('Identifying that part…'); identifyUnknowns([u]); } return; }
   const p=e.target.closest('[data-part]'); if(p){ selectPart(p.dataset.part, !S.moveMode); return; }
   // double-tap to zoom; single tap on a section filters it
   const now=Date.now();
