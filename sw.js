@@ -1,7 +1,7 @@
 // BoardScan service worker — makes the app installable and lets it open offline.
 // The app page is fetched fresh when online (so updates appear straight away) and
 // falls back to the cached copy when offline. API calls are never cached.
-const CACHE = 'boardscan-v3';
+const CACHE = 'boardscan-v4';
 const SHELL = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png', './icon-maskable-512.png', './apple-touch-icon.png'];
 
 self.addEventListener('install', e => {
