@@ -148,6 +148,8 @@
   .symlabel.up{transform:translate(-50%,-100%)}
   .symlabel.rt{transform:translate(3px,-50%);text-align:left}
   .symlabel.mid{transform:translate(-50%,-50%)}
+  .symlabel.crowded{opacity:.5}
+  .symlabel .r{display:inline-block}
   .symlabel.sel{color:#ffd60a;z-index:5}
   .solderrow{display:flex;gap:10px;margin-top:10px}
   .solderrow .btn{flex:1}
@@ -1170,6 +1172,59 @@ function renderOverlay(){
     });
   }
   labels.innerHTML=l;
+  if(S.showParts && S.showSym) scheduleLabels();
+}
+
+/* ---------- symbol labels: keep them from overlapping ----------
+   Labels stay a fixed size on screen while the photo zooms, so how crowded they are changes
+   with zoom. After each render (and zoom) every label is measured once, then placed greedily:
+   selected and bigger parts first, each trying its normal spot, the other side of its symbol,
+   then small nudges. If the full label (reference + value) fits nowhere, it drops to just the
+   reference; if even that fits nowhere it is shown faded at its normal spot. */
+let labelRAF=0;
+function scheduleLabels(){ cancelAnimationFrame(labelRAF); labelRAF=requestAnimationFrame(layoutLabels); }
+function layoutLabels(){
+  const board=$('board'), W=board.clientWidth, H=board.clientHeight;
+  const els=[...$('labels').querySelectorAll('.symlabel')];
+  if(!els.length || !W || !H) return;
+  // read pass
+  const items=els.map(el=>{
+    const r=el.querySelector('.r'), v=el.querySelector('small');
+    if(v) v.style.display='';
+    return {el, v, pos:el.dataset.pos, sel:el.classList.contains('sel'), pri:+el.dataset.pri||0,
+      ax:+el.dataset.ax/100*W, ay:+el.dataset.ay/100*H, cx:+el.dataset.cx/100*W, cy:+el.dataset.cy/100*H,
+      wf:el.offsetWidth, hf:el.offsetHeight, wr:r.offsetWidth+4, hr:r.offsetHeight+2};
+  });
+  items.sort((a,b)=>(b.sel-a.sel) || (b.pri-a.pri));
+  const placed=[], M=2;
+  const hits=(x,y,w,h)=>placed.some(q=>x<q.x+q.w+M && x+w+M>q.x && y<q.y+q.h+M && y+h+M>q.y);
+  const inside=(x,y,w,h)=>x>=-2 && y>=-2 && x+w<=W+2 && y+h<=H+2;
+  const spot=(pos,ax,ay,w,h)=> pos==='up'?[ax-w/2, ay-h] : pos==='down'?[ax-w/2, ay] : pos==='rt'?[ax+3, ay-h/2] : pos==='lf'?[ax-3-w, ay-h/2] : [ax-w/2, ay-h/2];
+  const OPP={up:'down', rt:'lf'};
+  // write pass (positions only; no layout reads in between)
+  items.forEach(it=>{
+    const modes = it.v && !it.sel ? [[it.wf,it.hf,true],[it.wr,it.hr,false]] : [[it.wf,it.hf,true]];
+    let best=null;
+    for(const [w,h,full] of modes){
+      const cands=[spot(it.pos,it.ax,it.ay,w,h)];
+      if(OPP[it.pos]) cands.push(spot(OPP[it.pos], 2*it.cx-it.ax, 2*it.cy-it.ay, w, h));
+      const [bx,by]=cands[0];
+      for(const [dx,dy] of [[-.55,0],[.55,0],[0,-1],[-.55,-1],[.55,-1],[0,1],[-1.05,0],[1.05,0]]) cands.push([bx+dx*w, by+dy*h]);
+      const ok=cands.find(([x,y])=>inside(x,y,w,h) && !hits(x,y,w,h));
+      if(ok){ best={x:ok[0], y:ok[1], w, h, full}; break; }
+    }
+    let faded=false;
+    if(!best){ const [w,h]=it.v?[it.wr,it.hr]:[it.wf,it.hf]; const [x,y]=spot(it.pos,it.ax,it.ay,w,h); best={x,y,w,h,full:!it.v}; faded=true; }
+    else placed.push(best);
+    it.best=best; it.faded=faded;
+  });
+  items.forEach(it=>{
+    const b=it.best;
+    if(it.v) it.v.style.display = b.full ? '' : 'none';
+    it.el.style.transform=`translate(${(b.x-it.ax).toFixed(1)}px, ${(b.y-it.ay).toFixed(1)}px)`;
+    it.el.style.textAlign = b.x>it.ax ? 'left' : b.x+b.w<it.ax ? 'right' : 'center';
+    it.el.classList.toggle('crowded', it.faded);
+  });
 }
 
 function renderList(){
@@ -1191,7 +1246,7 @@ function refresh(){ renderLegend(); renderOverlay(); renderList(); }
 
 /* ---------- zoom ---------- */
 const ZMAX=6;
-function setZoom(z){ S.zoom=Math.max(1,Math.min(ZMAX,z)); $('board').style.width=(S.zoom*100)+'%'; $('zoomLbl').textContent=Math.round(S.zoom*100)+'%'; }
+function setZoom(z){ S.zoom=Math.max(1,Math.min(ZMAX,z)); $('board').style.width=(S.zoom*100)+'%'; $('zoomLbl').textContent=Math.round(S.zoom*100)+'%'; if(S.showSym) scheduleLabels(); }
 /* zoom keeping the point under (clientX, clientY) fixed */
 function zoomAt(z, clientX, clientY){
   const sc=$('scroller'), rc=sc.getBoundingClientRect();
@@ -2073,7 +2128,7 @@ function symGeom(p, asp){
   const b=p.box, k=symKind(p), A=pt=>{ const m=mapPt(pt); return [m[0], m[1]*asp]; };
   const c0=ctr(b), c=A(c0);
   if(!inView(c[0], c[1]/asp)) return null;
-  if(k==='box') return {shape:`<polygon points="${ptsAttr(corners(b).map(A))}"/>`, lx:c[0], ly:c[1], pos:'mid'};
+  if(k==='box') return {shape:`<polygon points="${ptsAttr(corners(b).map(A))}"/>`, lx:c[0], ly:c[1], cx:c[0], cy:c[1], pos:'mid'};
   const horiz = b[2] >= b[3]*(S.topAsp||1);
   const e1=horiz?[b[0],c0[1]]:[c0[0],b[1]], e2=horiz?[b[0]+b[2],c0[1]]:[c0[0],b[1]+b[3]];
   const s1=horiz?[c0[0],b[1]]:[b[0],c0[1]], s2=horiz?[c0[0],b[1]+b[3]]:[b[0]+b[2],c0[1]];
@@ -2087,7 +2142,7 @@ function symGeom(p, asp){
   let nx=-Math.sin(ang), ny=Math.cos(ang);                           // label goes above, or to the right
   if(isH ? ny>0 : nx<0){ nx=-nx; ny=-ny; }
   return {shape:sh.svg, tf:`translate(${c[0].toFixed(1)} ${c[1].toFixed(1)}) rotate(${(ang*180/Math.PI).toFixed(1)})`,
-    lx:c[0]+nx*sh.half, ly:c[1]+ny*sh.half, pos:isH?'up':'rt'};
+    lx:c[0]+nx*sh.half, ly:c[1]+ny*sh.half, cx:c[0], cy:c[1], pos:isH?'up':'rt'};
 }
 function renderSymbols(){
   const svg=$('symbols'), asp=viewAsp(), r=S.scan;
@@ -2101,7 +2156,9 @@ function renderSymbols(){
     if(S.selected===p.id) sel+=shape; else body+=shape;
     const ax=g.lx/10, ay=g.ly/(10*asp), t2=shortVal(p);
     if(ax<0||ax>100||ay<0||ay>100) return;
-    lab+=`<div class="symlabel ${g.pos} ${S.selected===p.id?'sel':''}" data-part="${esc(p.id)}" style="left:${ax.toFixed(2)}%;top:${ay.toFixed(2)}%">${esc(p.ref||('#'+p._n))}${t2?`<small>${esc(t2)}</small>`:''}</div>`;
+    lab+=`<div class="symlabel ${g.pos} ${S.selected===p.id?'sel':''}" data-part="${esc(p.id)}" data-pos="${g.pos}" data-pri="${Math.round(p.box[2]*p.box[3])}"
+      data-ax="${ax.toFixed(3)}" data-ay="${ay.toFixed(3)}" data-cx="${(g.cx/10).toFixed(3)}" data-cy="${(g.cy/(10*asp)).toFixed(3)}"
+      style="left:${ax.toFixed(2)}%;top:${ay.toFixed(2)}%"><span class="r">${esc(p.ref||('#'+p._n))}</span>${t2?`<small>${esc(t2)}</small>`:''}</div>`;
   });
   svg.innerHTML=`<g class="symh">${body}${sel}</g><g class="sym">${body}</g><g class="sym selsym">${sel}</g>`;
   return lab;
@@ -2418,6 +2475,8 @@ $('ffChips').onclick=e=>{ const b=e.target.closest('[data-ff]'); if(b) openFF(b.
 $('ffClose').onclick=closeFF; $('ffBg').onclick=closeFF;
 $('ffResume').onclick=()=>{ if(S.ff) openFF(S.ff.secId); };
 $('ffBody').addEventListener('click', ffBodyClick);
+window.addEventListener('resize', ()=>{ if(S.showSym) scheduleLabels(); });
+$('boardImg').addEventListener('load', ()=>{ if(S.showSym && S.scan) scheduleLabels(); });
 
 /* solder side, symbols & alignment */
 S.showSym = store.get('sym','0')==='1';
