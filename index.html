@@ -197,7 +197,7 @@
       </div>
       <label class="switchrow" for="detailedChk">
         <input type="checkbox" id="detailedChk">
-        <span><b>Detailed scan</b><br><span class="small muted">Scans the photo in 4 quarters at full resolution to find more small parts. Slower and about 4× the cost.</span></span>
+        <span><b>Detailed scan</b><br><span class="small muted">Finds the board, then scans it in 9 overlapping tiles at full resolution, listing every part separately with tighter positions. Best for the Symbols overlay. Slower, and about 10× the cost of a normal scan.</span></span>
       </label>
       <button class="btn block" id="demoBtn" style="margin-top:10px">▶ Try the demo board</button>
       <input type="file" id="cameraInput" accept="image/*" capture="environment" class="hidden">
@@ -639,47 +639,108 @@ Give: a pinout for a diagram; multimeter tests with the exact dial setting and w
 SAFETY: for anything on the mains/primary side, tests must be done powered off with the bulk capacitor discharged. For scope work on the primary side, state clearly that the scope ground clip must never go on mains-referenced circuitry unless the device is fed from an isolation transformer or a differential probe is used.
 British spelling, plain English.`;
 
-/* ---------- detailed scan: 4 overlapping quarters at full resolution ---------- */
-const TILE_SPANS = [[0,575],[425,1000]];   // 0–1000 units, 15% overlap
-const TILE_NAMES = [['top-left','top-right'],['bottom-left','bottom-right']];
+/* ---------- detailed scan: find the board, then 9 overlapping tiles with rulers ----------
+   Vision models are much better at reading positions off a scale than at estimating them, and
+   much better at small parts when each one fills more of the image. So the detailed scan:
+   1. asks where the board is, and crops the background away;
+   2. cuts the board into a 3×3 grid of overlapping tiles at full resolution;
+   3. puts rulers (0–1000) round each tile and asks for every part individually. */
+const TILE_N = 3, TILE_OVERLAP = 0.14;
+const TILE_ROW = ['top','middle','bottom'], TILE_COL = ['left','centre','right'];
 
-function tileCanvas(span){
+/* Copy of a canvas with a white margin carrying 0–1000 rulers on all four sides */
+function withRulers(src, maxEdge=1568){
+  const M=Math.round(Math.max(28, maxEdge*0.03));
+  const k=Math.min(2, (maxEdge-2*M)/Math.max(src.width, src.height));        // small tiles are enlarged (up to 2×)
+  const w=Math.round(src.width*k), h=Math.round(src.height*k);
+  const c=document.createElement('canvas'); c.width=w+2*M; c.height=h+2*M;
+  const g=c.getContext('2d'); g.imageSmoothingQuality='high';
+  g.fillStyle='#fff'; g.fillRect(0,0,c.width,c.height);
+  g.drawImage(src,M,M,w,h);
+  g.fillStyle='#000'; g.strokeStyle='#000'; g.lineWidth=Math.max(1,M/14);
+  g.font=`bold ${Math.round(M*0.42)}px sans-serif`; g.textBaseline='middle';
+  const every = Math.min(w,h) >= M*0.42*2.6*11 ? 100 : 200;                  // number every 100, or 200 if cramped
+  for(let v=0; v<=1000; v+=50){
+    const x=M+v/1000*w, y=M+v/1000*h, major=v%every===0, t=v%100===0?M*0.45:M*0.22;
+    g.beginPath();
+    g.moveTo(x,M); g.lineTo(x,M-t); g.moveTo(x,M+h); g.lineTo(x,M+h+t);
+    g.moveTo(M,y); g.lineTo(M-t,y); g.moveTo(M+w,y); g.lineTo(M+w+t,y);
+    g.stroke();
+    if(major){
+      g.textAlign='center'; g.fillText(String(v), x, M*0.3); g.fillText(String(v), x, c.height-M*0.3);
+      g.save(); g.translate(M*0.3, y); g.rotate(-Math.PI/2); g.fillText(String(v),0,0); g.restore();
+      g.save(); g.translate(c.width-M*0.3, y); g.rotate(Math.PI/2); g.fillText(String(v),0,0); g.restore();
+    }
+  }
+  return c;
+}
+/* Crop of the full photo: region [x0,y0,x1,y1] in 0–1000 units */
+function regionCanvas(r, maxEdge=3200){
   const src=S.fullCanvas, W=src.width, H=src.height;
-  const [x0,x1]=span.x, [y0,y1]=span.y;
-  const sx=x0/1000*W, sy=y0/1000*H, sw=(x1-x0)/1000*W, sh=(y1-y0)/1000*H;
-  const k=Math.min(1, 1568/Math.max(sw,sh));
-  const c=document.createElement('canvas'); c.width=Math.round(sw*k); c.height=Math.round(sh*k);
+  const sx=r[0]/1000*W, sy=r[1]/1000*H, sw=(r[2]-r[0])/1000*W, sh=(r[3]-r[1])/1000*H;
+  const k=Math.min(1, maxEdge/Math.max(sw,sh));
+  const c=document.createElement('canvas'); c.width=Math.max(1,Math.round(sw*k)); c.height=Math.max(1,Math.round(sh*k));
   const g=c.getContext('2d'); g.imageSmoothingQuality='high'; g.drawImage(src,sx,sy,sw,sh,0,0,c.width,c.height);
   return c;
 }
+const jpegPart = c => ({type:'image', source:{type:'base64', media_type:'image/jpeg', data:b64(c,.9)}});
+
+const BOARD_TOOL = {name:'locate_board', description:'Report where the circuit board is in the photo.',
+  input_schema:{type:'object', required:['found','box'], properties:{
+    found:{type:'boolean', description:'False if no circuit board is visible.'},
+    box:{...BOX, description:'Box around the whole circuit board itself (its edges), excluding background, table, hands and cables: [x, y, width, height] read off the rulers, 0–1000.'} }}};
+
+async function locateBoard(){
+  try{
+    const res=await callClaude({system:'You find circuit boards in photos and report their position precisely using the rulers printed around the image.',
+      content:[jpegPart(withRulers(toCanvas(S.fullCanvas,1200),1100)), {type:'text', text:'Where is the circuit board in this photo? The white margin with rulers is not part of the photo; read the board edges off the rulers (0–1000 across and down).'}],
+      tool:BOARD_TOOL, maxTokens:400});
+    const b=fixBox(res?.box);
+    if(!res?.found || !b || b[2]*b[3] < 1000*1000*0.08) return null;   // missing or implausibly small: use the whole photo
+    const m=25;
+    return [Math.max(0,b[0]-m), Math.max(0,b[1]-m), Math.min(1000,b[0]+b[2]+m), Math.min(1000,b[1]+b[3]+m)];
+  }catch(e){ return null; }
+}
+
+const TILE_SYSTEM_EXTRA = `
+
+FOR THIS RESPONSE (overlay tile): this overrides task 2. List EVERY individual component visible in this tile, including every tiny surface-mount resistor, capacitor, diode and transistor. NEVER group parts: R17 and R18 are two separate entries, each with its own box. Up to 90 entries. Where a reference designator is printed on the silkscreen next to a part (R14, C12, U3, Q2, D4, L1…), put it in ref. Each box must be tight around the component's body only — not its silkscreen label, not its solder pads area beyond the body, not empty board. Read box edges off the rulers. Keep role to at most 8 words.`;
 
 async function scanTiles(note, onParts, token){
+  setStatus('Detailed scan: finding the board in the photo');
+  const R = await locateBoard() || [0,0,1000,1000];
+  if(token!==S.scanToken) return {};
+  S.boardRegion=R;
+  const spanX=R[2]-R[0], spanY=R[3]-R[1];
+  const tw=spanX/(TILE_N-(TILE_N-1)*TILE_OVERLAP), th=spanY/(TILE_N-(TILE_N-1)*TILE_OVERLAP);
   const jobs=[];
-  for(let r=0;r<2;r++) for(let c=0;c<2;c++) jobs.push({span:{x:TILE_SPANS[c], y:TILE_SPANS[r]}, name:TILE_NAMES[r][c]});
+  for(let r=0;r<TILE_N;r++) for(let c=0;c<TILE_N;c++){
+    const x0=R[0]+c*tw*(1-TILE_OVERLAP), y0=R[1]+r*th*(1-TILE_OVERLAP);
+    jobs.push({reg:[x0, y0, Math.min(1000,x0+tw), Math.min(1000,y0+th)], name:`${TILE_ROW[r]}-${TILE_COL[c]}`});
+  }
   let done=0;
+  setStatus(`Finding parts: 0 of ${jobs.length} tiles done`);
   const results = await Promise.allSettled(jobs.map(async j=>{
-    const content=[
-      {type:'image', source:{type:'base64', media_type:'image/jpeg', data:b64(tileCanvas(j.span))}},
-      {type:'text', text:`This image is the ${j.name} quarter of a larger circuit board photo (the quarters overlap slightly). ${note?`The board is from: ${note}. `:''}List every component in this quarter. Include parts cut off at the edge only if at least half of the part is visible. Bounding boxes are relative to THIS image.`}
-    ];
+    const content=[ jpegPart(withRulers(regionCanvas(j.reg))),
+      {type:'text', text:`This is the ${j.name} tile of a circuit board photo that has been cut into a ${TILE_N}×${TILE_N} grid of overlapping tiles. The white margin with rulers is not part of the photo: the rulers give coordinates 0–1000 across and down THIS tile. ${note?`The board is from: ${note}. `:''}List every individual component in this tile. Include a part cut off at the edge only if at least half of it is visible.`} ];
     try{
-      const res = await getParts(content);
-      const [x0,x1]=j.span.x, [y0,y1]=j.span.y;
+      const res = await getParts(content, TILE_SYSTEM_EXTRA, 14000);
+      const [x0,y0,x1,y1]=j.reg, sx=(x1-x0)/1000, sy=(y1-y0)/1000;
       const parts = asArray(res?.components).map(parseMaybe).filter(p=>p&&typeof p==='object').map(p=>{
-        const b=fixBox(p.box);
-        p.box = b ? [ Math.round(x0+b[0]*(x1-x0)/1000), Math.round(y0+b[1]*(y1-y0)/1000), Math.round(b[2]*(x1-x0)/1000), Math.round(b[3]*(y1-y0)/1000) ] : null;
+        const b=rawBox(p.box);
+        p.box = b ? clampBox([ x0+b[0]*sx, y0+b[1]*sy, b[2]*sx, b[3]*sy ]) : null;   // clamp only once, in whole-photo units
         return p;
       });
       if(token===S.scanToken) onParts(parts);
       return parts.length;
     } finally {
-      done++; if(token===S.scanToken) setStatus(`Finding parts: ${done} of 4 quarters done`);
+      done++; if(token===S.scanToken){ S.partsStatus=`Finding parts: ${done} of ${jobs.length} tiles done`; setStatus(S.partsStatus); }
     }
   }));
   const ok=results.filter(r=>r.status==='fulfilled');
   if(!ok.length) throw results[0].reason;
   const failed=results.length-ok.length;
-  return {_tileNote: failed?`${failed} of 4 quarters failed, so some parts may be missing.`:''};
+  return {_tileNote: failed?`${failed} of ${jobs.length} tiles failed, so some parts may be missing.`:''};
 }
 
 const typeKey = t => String(t||'').toLowerCase().replace(/capacitor_?(electrolytic|ceramic|film)?/,'capacitor').replace(/_/g,' ').trim();
@@ -924,7 +985,7 @@ async function runScan(img, url){
       {type:'text', text: note ? `The user says this board is from: ${note}` : 'No description of the device was given.'}
     ];
     const detailed = $('detailedChk').checked;
-    setStatus(detailed ? 'Detailed scan: looking at the board in 4 quarters' : 'Analysing the board');
+    setStatus(detailed ? 'Detailed scan: finding the board in the photo' : 'Analysing the board');
 
     const onParts = list => {
       mergeInto(S.acc, list);
@@ -935,7 +996,7 @@ async function runScan(img, url){
       S.raw={...ov, components:[...S.acc], detailed};
       S.title=ov.device_guess||'Circuit board';
       S.scan=normalise(JSON.parse(JSON.stringify(S.raw)));
-      if(S.partsLoading && !S.acc.length) S.partsStatus = detailed ? 'Finding parts: 0 of 4 quarters done' : 'Finding parts';
+      if(S.partsLoading && !S.acc.length) S.partsStatus = detailed ? (S.partsStatus||'Detailed scan: finding the board') : 'Finding parts';
       try{ renderResult(); }catch(e){ console.error(e); toast('Display problem: '+e.message, 6000); }
       return ov;
     });
@@ -1003,13 +1064,13 @@ async function retrySections(){
   }
 }
 
-async function getParts(content){
+async function getParts(content, extra='', maxTokens=8000){
   try{
-    return await callClaude({system:SCAN_SYSTEM+PARTS_FOCUS, content, tool:PARTS_TOOL, maxTokens:8000});
+    return await callClaude({system:SCAN_SYSTEM+PARTS_FOCUS+extra, content, tool:PARTS_TOOL, maxTokens});
   }catch(e){
     if(!e.truncated) throw e;
-    setStatus('Lots of parts — re-checking the most important ones');
-    return await callClaude({system:SCAN_SYSTEM+PARTS_FOCUS+'\nThis board is busy: list ONLY the 35 most repair-relevant parts this time.', content, tool:PARTS_TOOL, maxTokens:8000});
+    setStatus('Lots of parts — re-checking');
+    return await callClaude({system:SCAN_SYSTEM+PARTS_FOCUS+extra+(extra?'\nThis area is very busy: list at most 60 parts, keeping role to 4 words.':'\nThis board is busy: list ONLY the 35 most repair-relevant parts this time.'), content, tool:PARTS_TOOL, maxTokens});
   }
 }
 
@@ -1032,6 +1093,32 @@ function asArray(v){
   if(Array.isArray(v)) return v;
   if(v && typeof v==='object') return Object.values(v);
   return [];
+}
+/* Box in any shape the model returns → [x,y,w,h] numbers, with no clamping (tiles need the raw values,
+   since a part straddling a tile edge legitimately starts below 0) */
+function rawBox(b){
+  b=parseMaybe(b);
+  if(typeof b==='string'){ const n=b.match(/-?\d+(\.\d+)?/g); b=n?n.map(Number):null; }
+  if(b && !Array.isArray(b) && typeof b==='object'){
+    const g=(...k)=>{ for(const x of k) if(b[x]!=null) return Number(b[x]); return null; };
+    const x=g('x','left','x1','x_min','xmin'), y=g('y','top','y1','y_min','ymin');
+    let w=g('width','w'), h=g('height','h');
+    const x2=g('x2','right','x_max','xmax'), y2=g('y2','bottom','y_max','ymax');
+    if(w==null&&x2!=null&&x!=null) w=x2-x;
+    if(h==null&&y2!=null&&y!=null) h=y2-y;
+    b=[x,y,w,h];
+  }
+  if(!Array.isArray(b)||b.length<4) return null;
+  const r=b.slice(0,4).map(Number);
+  if(r.some(n=>!isFinite(n)) || r[2]<=0 || r[3]<=0) return null;
+  if(Math.max(...r.map(Math.abs))<=1.0001) return r.map(v=>v*1000);   // 0–1 scale
+  return r;
+}
+function clampBox([x,y,w,h]){
+  const x1=Math.max(0,Math.min(1000,x+w)), y1=Math.max(0,Math.min(1000,y+h));
+  x=Math.max(0,Math.min(1000,x)); y=Math.max(0,Math.min(1000,y));
+  if(x1-x<1 || y1-y<1) return null;
+  return [x, y, Math.max(2,x1-x), Math.max(2,y1-y)].map(Math.round);
 }
 function fixBox(b){
   b=parseMaybe(b);
@@ -1149,22 +1236,21 @@ function renderOverlay(){
     const c=secColour(s.type), dim=S.filter&&S.filter!==s.id;
     h+=`<polygon class="sec-rect ${dim?'dim':''}" data-sec="${esc(s.id)}" points="${ptsAttr(quad(s.box))}" fill="${c}" fill-opacity="${S.filter===s.id?0.28:0.16}" stroke="${c}" ${s.hazard==='danger'?'stroke-dasharray="6 4"':''}/>`;
   });
-  if(S.showParts) r.components.forEach(p=>{
+  if(S.showParts || S.showSym) r.components.forEach(p=>{
     if(S.filter && p.section_id!==S.filter) return;
     if(!p.box || S.selected!==p.id) return;
     h+=`<polygon class="part-rect sel" data-part="${esc(p.id)}" points="${ptsAttr(quad(p.box))}" stroke="${partColour(p)}"/>`;
   });
   svg.innerHTML=h;
   let l='';
-  if(S.showSec && (!S.showParts || S.filter)) r.sections.forEach(s=>{
+  if(S.showSec && (!(S.showParts||S.showSym) || S.filter)) r.sections.forEach(s=>{
     if(S.filter&&S.filter!==s.id) return;
     if(!s.box) return;
     const q=quad(s.box), x=clamp1000(Math.min(...q.map(p=>p[0]))), y=clamp1000(Math.min(...q.map(p=>p[1])));
     l+=`<div class="seclabel" style="left:${x/10}%;top:${y/10}%;background:${secColour(s.type)}">${esc(s.name)}</div>`;
   });
-  if(S.showParts && S.showSym) l+=renderSymbols();
-  else {
-    $('symbols').innerHTML='';
+  if(S.showSym) l+=renderSymbols(); else $('symbols').innerHTML='';
+  {
     if(S.showParts) r.components.forEach(p=>{
       if(S.filter && p.section_id!==S.filter) return;
       if(!p.box) return;
@@ -1174,7 +1260,7 @@ function renderOverlay(){
     });
   }
   labels.innerHTML=l;
-  if(S.showParts && S.showSym) scheduleLabels();
+  if(S.showSym) scheduleLabels();
 }
 
 /* ---------- symbol labels: keep them from overlapping ----------
@@ -2317,7 +2403,7 @@ function saveAlign(){
   S.solder={image, pts, flip:AL.flip, H, Hi:invH(H)};
   S.solderCanvas=AL.canvas; S.solderAsp=AL.asp; S._ghostKey=null;
   store.set('flip', AL.flip);
-  if(AL.wasNew){ S.showSym=true; store.set('sym','1'); if(!S.ghost) S.ghost=GHOST_STEPS[1]; }
+  if(AL.wasNew){ S.showSym=true; store.set('sym','1'); S.showParts=false; $('tgParts').classList.remove('on'); if(!S.ghost) S.ghost=GHOST_STEPS[1]; }
   show('resultView');
   setSide('solder');
   saveCurrent();
@@ -2501,7 +2587,12 @@ $('boardImg').addEventListener('load', ()=>{ if(S.showSym && S.scan) scheduleLab
 
 /* solder side, symbols & alignment */
 S.showSym = store.get('sym','0')==='1';
-$('tgSym').onclick=()=>{ S.showSym=!S.showSym; store.set('sym',S.showSym?'1':'0'); updateSolderUI(); renderOverlay(); };
+if(S.showSym){ S.showParts=false; $('tgParts').classList.remove('on'); }
+$('tgSym').onclick=()=>{
+  S.showSym=!S.showSym; store.set('sym',S.showSym?'1':'0');
+  if(S.showSym && S.showParts){ S.showParts=false; $('tgParts').classList.remove('on'); }   // symbols replace the numbered markers; Parts can be turned back on
+  updateSolderUI(); renderOverlay();
+};
 $('tgSide').onclick=()=>setSide(onSolder()?'top':'solder');
 $('tgGhost').onclick=()=>{ const i=GHOST_STEPS.indexOf(S.ghost); S.ghost=GHOST_STEPS[(i+1)%GHOST_STEPS.length]; updateSolderUI(); updateGhost(); };
 $('solderAdd').onclick=()=>$('solderInput').click();
