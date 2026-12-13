@@ -171,6 +171,9 @@
   .outline.edge{stroke:var(--accent);stroke-width:2px;stroke-dasharray:6 4}
   input[type=range]{width:100%;accent-color:var(--accent)}
   .toggle:disabled{opacity:.4}
+  .moving .symlabel,.moving .pin{touch-action:none;cursor:grab;outline:1px dashed rgba(255,214,10,.8);outline-offset:1px}
+  .moving .symlabel.dragging,.moving .pin.dragging{cursor:grabbing;color:#ffd60a;z-index:9}
+  .dimpart{opacity:.25}
 </style>
 </head>
 <body>
@@ -261,6 +264,8 @@
         <button class="toggle on" id="tgParts">Parts</button>
         <button class="toggle" id="tgSym">Symbols</button>
         <button class="toggle" id="tgAdd">＋ Add part</button>
+        <button class="toggle" id="tgMove">✥ Fix positions</button>
+        <button class="toggle hidden" id="tgUndoMove">↶ Undo move</button>
         <button class="toggle hidden" id="tgSide">⇆ Solder side</button>
         <button class="toggle hidden" id="tgGhost">See-through</button>
         <span style="flex:1"></span>
@@ -275,6 +280,7 @@
           <div id="labels"></div>
         </div>
       </div>
+      <div class="warnbox small hidden" id="moveHint" style="margin:0 0 8px">Drag a label or marker onto the part it belongs to. Zoom in first for small parts. Tap ✥ Fix positions again when you're done.</div>
       <div class="warnbox small hidden" id="addHint" style="margin:0 0 8px">Tap the missed part on the photo (zoom in first for small parts). Tap ＋ Add part again to cancel.</div>
       <p class="small" id="placeNote" style="margin:8px 0 0;color:var(--warn)"></p>
       <p class="small muted" style="margin:8px 0 0">Pinch or double-tap to zoom, drag to move. Tap a numbered marker or a part in the list. Turn Parts off to see section names. Symbols draws each part as a schematic symbol with its reference and value.</p>
@@ -349,7 +355,7 @@
   <details class="card small hidden" id="rawCard"><summary class="muted">Raw scan result (for troubleshooting)</summary>
     <button class="btn" style="margin:8px 0" id="copyRaw">Copy</button>
     <pre id="rawData" style="white-space:pre-wrap;word-break:break-word;max-height:300px;overflow:auto;font-size:11px"></pre></details>
-  <footer>BoardScan prototype · AI identification can be wrong — always confirm markings and measurements before replacing parts.<br><span id="appVersion">Version 2026-12-13b · board-finding scan</span></footer>
+  <footer>BoardScan prototype · AI identification can be wrong — always confirm markings and measurements before replacing parts.<br><span id="appVersion">Version 2026-12-13c · fix positions</span></footer>
 </main>
 
 <div id="toast"></div>
@@ -690,21 +696,41 @@ const BOARD_TOOL = {name:'locate_board', description:'Report where the circuit b
     found:{type:'boolean', description:'False if no circuit board is visible.'},
     box:{...BOX, description:'Box around the whole circuit board itself (its edges), excluding background, table, hands and cables: [x, y, width, height] read off the rulers, 0–1000.'} }}};
 
+/* Two passes: a rough box from the whole photo, then the edges read again from a close-up of
+   that area, which pins them down much more tightly. */
+const BOARD_SYS='You find circuit boards in photos and report their position precisely using the rulers printed around the image. The board is the flat (usually green, blue or brown) printed circuit board itself. Its edges are where the board material ends — not the background, table, paper, shadows, hands or cables, and not loose wires sticking out.';
+async function askBoard(canvas, maxEdge){
+  const res=await callClaude({system:BOARD_SYS,
+    content:[jpegPart(withRulers(canvas,maxEdge)), {type:'text', text:'Where is the circuit board in this image? The white margin with rulers is not part of the image; read the four board edges off the rulers (0–1000 across and down). Be precise: the box should touch the board edges, with no background inside it.'}],
+    tool:BOARD_TOOL, maxTokens:400});
+  const b=fixBox(res?.box);
+  return res?.found && b ? b : null;
+}
 async function locateBoard(){
   try{
-    const res=await callClaude({system:'You find circuit boards in photos and report their position precisely using the rulers printed around the image.',
-      content:[jpegPart(withRulers(toCanvas(S.fullCanvas,1200),1100)), {type:'text', text:'Where is the circuit board in this photo? The white margin with rulers is not part of the photo; read the board edges off the rulers (0–1000 across and down).'}],
-      tool:BOARD_TOOL, maxTokens:400});
-    const b=fixBox(res?.box);
-    if(!res?.found || !b || b[2]*b[3] < 1000*1000*0.08) return null;   // missing or implausibly small: use the whole photo
-    const m=25;
-    return [Math.max(0,b[0]-m), Math.max(0,b[1]-m), Math.min(1000,b[0]+b[2]+m), Math.min(1000,b[1]+b[3]+m)];
+    const b=await askBoard(toCanvas(S.fullCanvas,1200),1100);
+    if(!b || b[2]*b[3] < 1000*1000*0.08) return null;     // missing or implausibly small: use the whole photo
+    let R=[b[0], b[1], b[0]+b[2], b[1]+b[3]];
+    try{   // refine on a close-up with an 8% margin round the rough box
+      const mx=b[2]*0.08, my=b[3]*0.08;
+      const C=[Math.max(0,R[0]-mx), Math.max(0,R[1]-my), Math.min(1000,R[2]+mx), Math.min(1000,R[3]+my)];
+      const f=await askBoard(regionCanvas(C,1600),1300);
+      if(f){
+        const sx=(C[2]-C[0])/1000, sy=(C[3]-C[1])/1000;
+        const F=[C[0]+f[0]*sx, C[1]+f[1]*sy, C[0]+(f[0]+f[2])*sx, C[1]+(f[1]+f[3])*sy];
+        // accept the refinement unless it disagrees wildly with the first answer
+        const area=(F[2]-F[0])*(F[3]-F[1]), area0=(R[2]-R[0])*(R[3]-R[1]);
+        if(area>area0*0.6 && area<area0*1.3) R=F;
+      }
+    }catch(e){}
+    const m=8;
+    return [Math.max(0,R[0]-m), Math.max(0,R[1]-m), Math.min(1000,R[2]+m), Math.min(1000,R[3]+m)];
   }catch(e){ return null; }
 }
 
 const TILE_SYSTEM_EXTRA = `
 
-FOR THIS RESPONSE (overlay scan): this overrides task 2. List EVERY individual component visible in this image, including every tiny surface-mount resistor, capacitor, diode and transistor. NEVER group parts: R17 and R18 are two separate entries, each with its own box. Up to 120 entries. Where a reference designator is printed on the silkscreen next to a part (R14, C12, U3, Q2, D4, L1…), put it in ref. Each box must be tight around the component's body only — not its silkscreen label, not its solder pads area beyond the body, not empty board. Read box edges off the rulers. Keep role to at most 8 words.`;
+FOR THIS RESPONSE (overlay scan): this overrides task 2. List EVERY individual component visible in this image, including every tiny surface-mount resistor, capacitor, diode and transistor. NEVER group parts: R17 and R18 are two separate entries, each with its own box. Up to 120 entries. Where a reference designator is printed on the silkscreen next to a part (R14, C12, U3, Q2, D4, L1…), put it in ref. Each box must be tight around the component's body only — not empty board. IMPORTANT: the white printed reference text (e.g. "R17") is NOT the component; it is printed beside the part. Box the actual part — the small black, brown, beige or metal body with solder at its ends or legs — never the printed text. Read box edges off the rulers. Keep role to at most 8 words.`;
 
 /* Both scan types: find the board, then look only at the board — as one ruled image (normal scan)
    or as a 3×3 grid of ruled tiles (detailed scan). */
@@ -738,7 +764,7 @@ async function scanTiles(note, onParts, token, detailed=true){
         p.box = b ? clampBox([ x0+b[0]*sx, y0+b[1]*sy, b[2]*sx, b[3]*sy ]) : null;   // clamp only once, in whole-photo units
         return p;
       });
-      const onBoard = parts.filter(p=>{ if(!p.box) return true; const [cx,cy]=ctr(p.box); return cx>=R[0]-5 && cx<=R[2]+5 && cy>=R[1]-5 && cy<=R[3]+5; });
+      const onBoard = parts.filter(p=>{ if(!p.box) return true; const [cx,cy]=ctr(p.box); return cx>=R[0] && cx<=R[2] && cy>=R[1] && cy<=R[3]; });
       if(token===S.scanToken) onParts(onBoard);
       return onBoard.length;
     } finally {
@@ -977,7 +1003,7 @@ async function startScan(file){
 async function runScan(img, url){
   S.demo=false; S.details={}; S.faults={}; S.ff=null; closeFF(); S.currentId=null; S.raw=null; S.scan=null; S.title='';
   const token = S.scanToken = Date.now();
-  S.acc=[]; S.nextId=0; S.partsLoading=true; S.scanning=true;
+  S.acc=[]; S.nextId=0; S.partsLoading=true; S.scanning=true; S.moveUndo=[];
   keepAwake(true);
   try{
     S.fullCanvas = toCanvas(img, 3200);
@@ -1193,7 +1219,7 @@ function renderResult(){
   renderLegend(); setSide(S.side); renderList();
   renderPlaceNote();
   try{ $('rawData').textContent=JSON.stringify(S.raw ?? r, null, 2); }catch(e){}
-  setAddMode(false);
+  setAddMode(false); setMoveMode(false);
   show('resultView');
 }
 function renderPlaceNote(){
@@ -2006,7 +2032,7 @@ function demoData(){
 
 function runDemo(){
   S.scanToken=0; S.partsLoading=false; S.scanning=false;
-  S.demo=true; S.details={}; S.raw=null; S.title=''; S.currentId=null; S.faults={}; S.ff=null; closeFF();
+  S.demo=true; S.details={}; S.raw=null; S.title=''; S.currentId=null; S.faults={}; S.ff=null; closeFF(); S.moveUndo=[];
   const url=demoSVG();
   resetSolder(); S.topURL=url; S.topAsp=0.7;
   $('boardImg').src=url;
@@ -2417,6 +2443,62 @@ function saveAlign(){
   toast('Solder side lined up');
 }
 
+/* ---------- fix positions: drag a label or marker onto the right part ----------
+   The part keeps its size and moves by the distance dragged. On the solder side the new spot is
+   mapped back through the alignment, so the fix shows on both sides. Fixes are saved with the scan. */
+function setMoveMode(on){
+  S.moveMode=on;
+  $('tgMove').classList.toggle('on',on); $('board').classList.toggle('moving',on);
+  $('moveHint').classList.toggle('hidden',!on);
+  $('tgUndoMove').classList.toggle('hidden', !on || !(S.moveUndo||[]).length);
+  if(on){
+    setAddMode(false);
+    if(!S.showSym && !S.showParts){ S.showParts=true; $('tgParts').classList.add('on'); renderOverlay(); }
+  }
+}
+function movePart(id, newBox, record=true){
+  const p=S.scan?.components.find(c=>c.id===id); if(!p) return;
+  if(record) (S.moveUndo=S.moveUndo||[]).push({id, box:p.box.slice()});
+  p.box=newBox; p.moved=true;
+  const rp=asArray(S.raw?.components).find(c=>c.id===id); if(rp){ rp.box=newBox.slice(); rp.moved=true; }
+  renderOverlay(); saveCurrent();
+  $('tgUndoMove').classList.toggle('hidden', !S.moveMode || !S.moveUndo.length);
+}
+(()=>{
+  const board=$('board'); let d=null;
+  const clear=()=>{ if(!d) return; d.el.classList.remove('dragging'); d.el.style.translate=''; board.querySelectorAll('.dimpart').forEach(g=>g.classList.remove('dimpart')); };
+  board.addEventListener('pointerdown',e=>{
+    if(!S.moveMode || (e.pointerType==='mouse' && e.button!==0)) return;
+    const el=e.target.closest('.symlabel,.pin'); if(!el) return;
+    const p=S.scan?.components.find(c=>c.id===el.dataset.part); if(!p || !p.box) return;
+    e.preventDefault();
+    try{ el.setPointerCapture(e.pointerId); }catch(_){}
+    d={el, p, id:e.pointerId, x:e.clientX, y:e.clientY, moved:false};
+    el.classList.add('dragging');
+    board.querySelectorAll('#symbols [data-part]').forEach(g=>{ if(g.dataset.part===p.id) g.classList.add('dimpart'); });
+  });
+  board.addEventListener('pointermove',e=>{
+    if(!d || e.pointerId!==d.id) return;
+    const dx=e.clientX-d.x, dy=e.clientY-d.y;
+    if(!d.moved && Math.hypot(dx,dy)<5) return;
+    d.moved=true; d.el.style.translate=`${dx}px ${dy}px`;
+  });
+  board.addEventListener('pointerup',e=>{
+    if(!d || e.pointerId!==d.id) return;
+    const {p,moved}=d, dx=e.clientX-d.x, dy=e.clientY-d.y;
+    clear(); d=null;
+    if(!moved) return;                                   // just a tap: the click handler selects it
+    S.gestureAt=Date.now();                              // swallow the click that follows a drag
+    const W=board.clientWidth, H=board.clientHeight, v=mapPt(ctr(p.box));
+    const nv=[v[0]+dx/W*1000, v[1]+dy/H*1000];
+    const nc=onSolder() ? applyH(S.solder.Hi, nv) : nv;
+    const w=p.box[2], h=p.box[3];
+    const x=Math.max(0,Math.min(1000-w, nc[0]-w/2)), y=Math.max(0,Math.min(1000-h, nc[1]-h/2));
+    movePart(p.id, [x,y,w,h].map(Math.round));
+  });
+  board.addEventListener('pointercancel',()=>{ clear(); d=null; });
+})();
+
 /* ---------- saved scans (IndexedDB, on this device) ---------- */
 function idb(){
   return new Promise((res,rej)=>{
@@ -2467,7 +2549,7 @@ async function openSaved(id){
   const r=await dbGet(id); if(!r) return;
   S.scanToken=0; S.partsLoading=false;
   S.demo=false; S.currentId=r.id; S.created=r.created; S.title=r.title; S.imageData=r.image; S.thumb=r.thumb;
-  S.details=r.details||{}; S.faults=r.faults||{}; S.ff=null; closeFF(); S.raw=r.scan; $('note').value=r.note||'';
+  S.details=r.details||{}; S.faults=r.faults||{}; S.ff=null; closeFF(); S.raw=r.scan; $('note').value=r.note||''; S.moveUndo=[];
   $('boardImg').src=r.image;
   const img=await loadImage(r.image); S.fullCanvas=toCanvas(img,3200);
   resetSolder(); S.topURL=r.image; S.topAsp=S.fullCanvas.height/S.fullCanvas.width;
@@ -2553,7 +2635,9 @@ $('checkRetake').onclick=()=>{ show('startView'); $('cameraInput').click(); };
 })();
 $('partSearch').oninput=renderList;
 $('legend').onclick=e=>{ const c=e.target.closest('[data-sec]'); if(!c) return; const id=c.dataset.sec||null; S.filter = (id && S.filter!==id) ? id : null; refresh(); };
-$('tgAdd').onclick=()=>setAddMode(!S.addMode);
+$('tgAdd').onclick=()=>{ setMoveMode(false); setAddMode(!S.addMode); };
+$('tgMove').onclick=()=>setMoveMode(!S.moveMode);
+$('tgUndoMove').onclick=()=>{ const u=(S.moveUndo||[]).pop(); if(u) movePart(u.id, u.box, false); };
 $('detailedChk').checked = store.get('detailed','0')==='1';
 $('detailedChk').onchange=e=>store.set('detailed', e.target.checked?'1':'0');
 let tapTimer=null, lastTap=null;
@@ -2568,7 +2652,7 @@ $('board').onclick=e=>{
     }
     addPartAt(pt[0], pt[1]); return;
   }
-  const p=e.target.closest('[data-part]'); if(p){ selectPart(p.dataset.part); return; }
+  const p=e.target.closest('[data-part]'); if(p){ selectPart(p.dataset.part, !S.moveMode); return; }
   // double-tap to zoom; single tap on a section filters it
   const now=Date.now();
   if(lastTap && now-lastTap.t<320 && Math.hypot(e.clientX-lastTap.x, e.clientY-lastTap.y)<40){
